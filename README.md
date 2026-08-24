@@ -4,7 +4,7 @@
 
 > A **free AI browser assistant** and Chrome side panel powered by **any free AI provider** — Gemini, DeepSeek, Groq, OpenRouter, Ollama and more. Full **browser automation** and computer use included. No Claude subscription required. Open-source, privacy-first, works offline with local models.
 
-[![Version](https://img.shields.io/badge/version-3.6.0-blue.svg)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[![Version](https://img.shields.io/badge/version-3.8.0-blue.svg)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.5-3178c6?logo=typescript)](https://www.typescriptlang.org/)
 [![Chrome Extension](https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome)](https://developer.chrome.com/docs/extensions/mv3/)
 [![GitHub stars](https://img.shields.io/github/stars/staimoorulhassan/Claude-Free-Extension?style=social)](https://github.com/staimoorulhassan/Claude-Free-Extension)
@@ -158,6 +158,36 @@ After any build, **reload the extension** in `chrome://extensions` (click the �
 
 ---
 
+## 🔌 MCP Server (New in v3.8.0)
+
+The extension now ships with a **Model Context Protocol (MCP) server** that lets AI assistants like **Claude Desktop**, **VS Code (Copilot)**, **Cursor**, and **Windsurf** connect with your development environment.
+
+### Quick Setup
+
+```bash
+cd mcp-server
+npm install
+npm run build
+```
+
+Then add the MCP config to your AI client. See `mcp-server/config/` for ready-to-use templates for each client.
+
+### Available Tools
+
+| Tool | Description |
+|------|-------------|
+| `list-project-tree` | Browse project directory structure |
+| `read-file` | Read file contents (with optional line range) |
+| `search-files` | Search for text/regex patterns across files |
+| `system-info` | Get OS, CPU, memory, and Node.js info |
+| `run-command` | Execute shell commands |
+| `get-package-info` | Read package.json dependencies & scripts |
+| `todo-add/list/complete/remove` | In-memory task management |
+
+See [`mcp-server/README.md`](mcp-server/README.md) for full documentation.
+
+---
+
 ## 🤝 Contributing
 
 Contributions are welcome!
@@ -180,6 +210,8 @@ Good first issues are labeled [`good first issue`](https://github.com/staimoorul
 
 | Version | Highlights |
 |---|---|
+| **v3.8.0** | MCP server — new `mcp-server/` directory with an MCP (Model Context Protocol) server that lets Claude Desktop, VS Code, Cursor, Windsurf and other AI tools connect with your dev environment via stdio; includes 10 tools for project exploration, system info, command execution, and task management |
+| **v3.7.0** | Performance and stability — ~40% faster agent loop via reduced hardcoded waits; fix for storage quota exceeded and sidePanel.open() gesture error; microphone permission fix for Web Speech API; SpiderFoot CSP fix |
 | **v3.6.0** | Voice input — a mic button in the composer transcribes speech into the message box via the Web Speech API (speech-to-text only); new `Voice input language` setting (BCP-47, default en-US) in the sidepanel and options |
 | **v3.5.1** | Fix web_search — the DuckDuckGo results fetch was blocked by the extension CSP (`html.duckduckgo.com` added to `connect-src`) |
 | **v3.5.0** | Group confinement — the extension only works inside its "Claude Free" tab group: selecting a tab outside the group hides the extension (panel closes, agent stops) and closing the group shuts it down; the computer tool refuses to act on any tab outside the group, so the agent never sees what happens outside it |

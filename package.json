@@ -1,12 +1,14 @@
 {
   "name": "claude-free",
-  "version": "3.7.0",
+  "version": "3.8.0",
   "private": true,
   "scripts": {
     "dev": "vite build --watch --mode development",
     "build": "vite build",
     "type-check": "tsc --noEmit",
-    "test": "vitest run && node --test tests/specs.test.mjs"
+    "test": "vitest run && node --test tests/specs.test.mjs",
+    "mcp:build": "cd mcp-server && npm run build",
+    "mcp:start": "cd mcp-server && npm start"
   },
   "dependencies": {
     "highlight.js": "^11.11.1",

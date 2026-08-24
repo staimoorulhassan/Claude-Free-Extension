@@ -1,0 +1,35 @@
+{
+  "name": "freebuff-mcp-server",
+  "version": "1.0.0",
+  "description": "MCP server that lets VS Code, Claude Desktop, Cursor, and other AI tools connect and interact with your development environment",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "freebuff-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsc --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "vscode",
+    "claude-desktop",
+    "cursor",
+    "ai-tools"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.0.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
