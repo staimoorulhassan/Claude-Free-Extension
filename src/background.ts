@@ -18,6 +18,7 @@ import {
   fetchPageAsText, fetchSitemapUrls,
 } from './lib/webResearch';
 import type { ExecutionJournal, AppSettings } from './lib/types';
+import { startMcpBridge, getMcpBridgeStatus } from './mcpBridge';
 
 // ── Offscreen keepalive lifecycle (T033/T034) ────────────────────────────────────
 // Created lazily on the first active task, closed once no journal is in_progress —
@@ -1088,21 +1089,69 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
     }
 
     case 'execute_js': {
-      // T017: arbitrary script execution — isolated (non-MAIN) world, so agent-generated
-      // script can't reach into page globals. Caller (store.ts) always requires approval
-      // for this action regardless of the user's general approval setting (T022).
+      // T017: arbitrary script execution, in the page's MAIN world via CDP
+      // Runtime.evaluate.
+      //
+      // This used to go through chrome.scripting.executeScript with
+      // `new Function(src)` inside the injected function. That silently did
+      // nothing on every call: injected extension code inherits the extension
+      // CSP (script-src 'self', no 'unsafe-eval'), so the Function constructor
+      // was refused, and executeScript reports that as `result: undefined`
+      // rather than throwing — so the failure never reached the catch below and
+      // every script came back as "Result: null".
+      //
+      // CDP evaluation is the only way to run arbitrary source text, and MAIN
+      // world is what the documented capabilities actually need: patching
+      // window.fetch / XMLHttpRequest to intercept requests, reading and
+      // mutating page globals, and viewport/device simulation.
+      //
+      // Caller (store.ts) always requires approval for this action regardless of
+      // the user's general approval setting (T022).
+      const src = action.script ?? '';
+      if (!src.trim()) {
+        return [{ type: 'text', text: 'Error: execute_js requires a non-empty "script"' }];
+      }
+      // A script written with `return` has to be wrapped in a function body.
+      // Anything else is evaluated as a program so its final expression is the
+      // result (`document.title` works, not just `return document.title`).
+      // The async wrapper also lets `await` be used at the top level.
+      const usesReturn = /(^|[^.A-Za-z0-9_$])return([^A-Za-z0-9_$]|$)/.test(src);
+      const expression = usesReturn ? `(async () => {
+${src}
+})()` : src;
       try {
-        const results = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: (src: string) => {
-            // eslint-disable-next-line no-new-func
-            const fn = new Function(src);
-            return fn();
-          },
-          args: [action.script ?? ''],
-        });
-        const value = results[0]?.result;
-        return [{ type: 'text', text: `Result: ${JSON.stringify(value) ?? 'undefined'}` }];
+        const res = (await cdp(tabId, 'Runtime.evaluate', {
+          expression,
+          awaitPromise: true,
+          returnByValue: true,
+          userGesture: true,
+        })) as {
+          result?: { type?: string; value?: unknown; description?: string };
+          exceptionDetails?: {
+            text?: string;
+            exception?: { description?: string; value?: unknown };
+          };
+        } | undefined;
+
+        const ex = res?.exceptionDetails;
+        if (ex) {
+          const thrown = ex.exception;
+          const detail =
+            thrown?.description ??
+            (thrown?.value !== undefined ? JSON.stringify(thrown.value) : undefined) ??
+            ex.text;
+          return [{ type: 'text', text: `Error: ${detail || 'Script threw an exception'}` }];
+        }
+
+        const r = res?.result;
+        if (!r || r.type === 'undefined') {
+          return [{ type: 'text', text: 'Result: undefined' }];
+        }
+        // returnByValue cannot serialise DOM nodes, functions or cyclic objects;
+        // Chrome sends a description instead of a value for those.
+        const serialized = r.value !== undefined ? JSON.stringify(r.value) : undefined;
+        const text = serialized ?? r.description ?? String(r.type);
+        return [{ type: 'text', text: `Result: ${text}` }];
       } catch (e) {
         return [{ type: 'text', text: `Error: ${(e as Error).message}` }];
       }
@@ -1369,4 +1418,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   return false;
+});
+
+// ── MCP / IDE Bridge ─────────────────────────────────────────────────────────
+// Start the local HTTP bridge server so IDE/MCP clients can send commands
+// directly into handleComputerUse().
+startMcpBridge((action: ComputerAction) => handleComputerUse(action, undefined)).catch((e: unknown) => {
+  console.error("[MCP Bridge] Failed to start:", e);
 });

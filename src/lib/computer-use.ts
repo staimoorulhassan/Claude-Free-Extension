@@ -18,7 +18,7 @@ export interface ComputerAction {
   selector?: string;          // type_text: ref_id-style selector for the target element
   submit?: boolean;           // type_text: press Enter after typing
   include_vision?: boolean;   // read_page_state: also return a base64 screenshot
-  script?: string;            // execute_js: JS source to run in an isolated world
+  script?: string;            // execute_js: JS source to run in the page (MAIN world)
   op?: 'open' | 'switch' | 'close' | 'group_status'; // manage_tabs
   tab_id?: number;            // manage_tabs
   prompt?: string;            // ask_user
@@ -154,7 +154,7 @@ export const COMPUTER_TOOL = {
       },
       script: {
         type: 'string',
-        description: 'JavaScript source to execute in an isolated world against the active tab (action="execute_js"). Return a JSON-serializable value. Always requires user approval.',
+        description: 'JavaScript source to execute in the active tab’s page context (action="execute_js"). Use `return` for a JSON-serializable value, or end with the expression you want back. Always requires user approval.',
       },
       op: {
         type: 'string',

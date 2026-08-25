@@ -4,7 +4,7 @@
 
 > A **free AI browser assistant** and Chrome side panel powered by **any free AI provider** — Gemini, DeepSeek, Groq, OpenRouter, Ollama and more. Full **browser automation** and computer use included. No Claude subscription required. Open-source, privacy-first, works offline with local models.
 
-[![Version](https://img.shields.io/badge/version-3.8.0-blue.svg)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[![Version](https://img.shields.io/badge/version-3.9.0-blue.svg)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.5-3178c6?logo=typescript)](https://www.typescriptlang.org/)
 [![Chrome Extension](https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome)](https://developer.chrome.com/docs/extensions/mv3/)
 [![GitHub stars](https://img.shields.io/github/stars/staimoorulhassan/Claude-Free-Extension?style=social)](https://github.com/staimoorulhassan/Claude-Free-Extension)
@@ -140,6 +140,10 @@ src/
 └── lib/                   # Provider adapters (Anthropic ↔ OpenAI format translation)
 
 accessibility-tree.js      # Injected into MAIN world for native-quality DOM interaction
+
+src/mcpBridge.ts           # WebSocket client — connects the worker to the IDE bridge
+bridge/server.mjs          # Dependency-free relay: HTTP for IDEs ⇄ WebSocket for the extension
+mcp-server/                # MCP server exposing project, system, todo and browser tools
 ```
 
 The built-in **Anthropic↔OpenAI adapter** (`src/lib/`) is what makes all 16 provider presets work transparently — the rest of the codebase only speaks Anthropic message format.
@@ -183,6 +187,31 @@ Then add the MCP config to your AI client. See `mcp-server/config/` for ready-to
 | `run-command` | Execute shell commands |
 | `get-package-info` | Read package.json dependencies & scripts |
 | `todo-add/list/complete/remove` | In-memory task management |
+| `browser-status` | Check the browser bridge / extension connection |
+| `browser-config` | Read the extension's provider & model settings (never the API key) |
+| `browser-execute` | Drive real Chrome — all 25 computer-tool actions |
+| `browser-diagnostics` | Console errors, failed requests, viewport, page content |
+| `browser-test` | Scripted browser tests with per-step pass/fail assertions |
+
+### 🌐 Your IDE can drive your browser
+
+The last five tools close the loop: your IDE sends a command, the extension performs
+it in **your real Chrome** (with your logins), and the result — page content, console
+errors, failed network requests, screenshots — comes straight back. When a step
+fails, the assistant sees the actual console output and can fix the problem before
+moving on.
+
+```
+IDE / MCP client ──stdio──▶ mcp-server ──HTTP──▶ bridge relay ◀──WebSocket── extension
+```
+
+MV3 service workers cannot listen on a port, so the extension dials **out** to a
+tiny dependency-free Node relay on `127.0.0.1:8472`. You never start it yourself —
+the MCP server launches it on first use, and the extension reconnects automatically.
+
+**Setup is just the MCP config above** → [`SETUP-IDE-BROWSER.md`](SETUP-IDE-BROWSER.md)
+walks through it step by step. Architecture and the plain HTTP API (usable from curl,
+any language, any tool — not just MCP) are in [`bridge/README.md`](bridge/README.md).
 
 See [`mcp-server/README.md`](mcp-server/README.md) for full documentation.
 
@@ -210,6 +239,7 @@ Good first issues are labeled [`good first issue`](https://github.com/staimoorul
 
 | Version | Highlights |
 |---|---|
+| **v3.9.0** | **IDE ⇄ browser bridge** — Claude Desktop, VS Code, Cursor, Windsurf and any MCP/HTTP client can now drive your real Chrome through the extension: 5 new browser tools covering all 25 computer actions, JSON results with console errors, network failures and request timings, screenshots as image blocks, and scripted tests with per-step pass/fail assertions |
 | **v3.8.0** | MCP server — new `mcp-server/` directory with an MCP (Model Context Protocol) server that lets Claude Desktop, VS Code, Cursor, Windsurf and other AI tools connect with your dev environment via stdio; includes 10 tools for project exploration, system info, command execution, and task management |
 | **v3.7.0** | Performance and stability — ~40% faster agent loop via reduced hardcoded waits; fix for storage quota exceeded and sidePanel.open() gesture error; microphone permission fix for Web Speech API; SpiderFoot CSP fix |
 | **v3.6.0** | Voice input — a mic button in the composer transcribes speech into the message box via the Web Speech API (speech-to-text only); new `Voice input language` setting (BCP-47, default en-US) in the sidepanel and options |

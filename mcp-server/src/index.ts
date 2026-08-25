@@ -17,13 +17,14 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { projectTools } from "./tools/project.js";
 import { systemTools } from "./tools/system.js";
 import { todoTools } from "./tools/todo.js";
+import { browserTools } from "./tools/browser.js";
 
 const SERVER_NAME = "freebuff-mcp-server";
 const SERVER_VERSION = "1.0.0";
 
 function createServer(): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
-  const allTools = { ...projectTools, ...systemTools, ...todoTools };
+  const allTools = { ...projectTools, ...systemTools, ...todoTools, ...browserTools };
   for (const [name, tool] of Object.entries(allTools)) {
     server.registerTool(name, { description: tool.description, inputSchema: tool.inputSchema }, tool.handler as any);
   }
