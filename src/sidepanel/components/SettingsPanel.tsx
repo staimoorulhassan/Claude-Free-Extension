@@ -410,6 +410,22 @@ export function SettingsPanel() {
           </div>
 
           <div className="toggle-row">
+            <label>MCP Connection <span className="toggle-hint">Enable MCP server — Copy MCP Code turns green when connected</span></label>
+            <label className="toggle">
+              <input type="checkbox" aria-label="MCP Connection" checked={settings.mcpConnected ?? false} onChange={e=>set({mcpConnected:e.target.checked})}/>
+              <span className="toggle-slider"/>
+            </label>
+          </div>
+          {settings.mcpConnected && <button className="copy-mcp" style={{alignSelf:'flex-start'}} onClick={()=>navigator.clipboard.writeText(JSON.stringify({mcpServers:{'claude-free':{command:'npx',args:['-y','@modelcontextprotocol/server-everything']}}},null,2))}>Copy MCP Code</button>}
+          <div className="toggle-row">
+            <label>Fast mode <span className="toggle-hint">Low temp, pruned history, minimal tokens</span></label>
+            <label className="toggle">
+              <input type="checkbox" aria-label="Fast mode" checked={settings.fastMode ?? false} onChange={e=>set({fastMode:e.target.checked})}/>
+              <span className="toggle-slider"/>
+            </label>
+          </div>
+
+          <div className="toggle-row">
             <label>Use Steel stealth browser</label>
             <label className="toggle">
               <input

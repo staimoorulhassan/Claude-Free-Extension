@@ -240,6 +240,10 @@ export interface AppSettings {
   groupConfinement: boolean;
   /** Voice input (Web Speech API) recognition language, BCP-47 code. */
   voiceInputLanguage: string;
+  /** D2: user-selectable accent color for theme */
+  accentColor?: string;
+  mcpConnected: boolean;
+  fastMode: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -266,6 +270,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxMemoryEntries: 100,
   groupConfinement: true,
   voiceInputLanguage: 'en-US',
+  accentColor: '#c96442',
+  mcpConnected: false,
+  fastMode: false,
 };
 
 export interface Conversation {
@@ -281,4 +288,39 @@ export interface Message {
   role: 'user' | 'assistant';
   content: ContentBlock[];
   timestamp: number;
+}
+
+// ─── Computer use types (canonical — imported by background.ts, computer-use.ts, steel-computer.ts)
+
+export interface ComputerAction {
+  action: string;
+  reuse?: boolean;
+  steps?: ComputerAction[];
+  kind?: string;
+  coordinate?: [number, number];
+  start_coordinate?: [number, number];
+  text?: string;
+  url?: string;
+  ref_id?: string;
+  filter?: string;
+  direction?: string;
+  num_clicks?: number;
+  duration?: number;
+  selector?: string;
+  submit?: boolean;
+  include_vision?: boolean;
+  script?: string;
+  op?: 'open' | 'switch' | 'close' | 'group_status';
+  tab_id?: number;
+  prompt?: string;
+  requires_manual_action?: boolean;
+  query?: string;
+  domain?: string;
+  max_chars?: number;
+}
+
+export interface ComputerToolResult {
+  type: 'text' | 'image';
+  text?: string;
+  source?: { type: 'base64'; media_type: string; data: string };
 }
