@@ -674,6 +674,10 @@ export const useStore = create<Store>((set, get) => ({
     const settings = { ...current, ...patch, provider: newProvider };
     set({ settings });
     await saveSettings(settings);
+    // Notify background to start/stop MCP bridge when mcpConnected toggles
+    if (patch.mcpConnected !== undefined && patch.mcpConnected !== current.mcpConnected) {
+      chrome.runtime.sendMessage({ type: 'MCP_TOGGLE', enabled: patch.mcpConnected }).catch(() => {});
+    }
   },
 
   setShowSettings: (v) => set({ showSettings: v }),

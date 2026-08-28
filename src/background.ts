@@ -18,7 +18,7 @@ import {
   fetchPageAsText, fetchSitemapUrls,
 } from './lib/webResearch';
 import type { ExecutionJournal, AppSettings } from './lib/types';
-import { startMcpBridge, getMcpBridgeStatus } from './mcpBridge';
+import { startMcpBridge, stopMcpBridge, getMcpBridgeStatus } from './mcpBridge';
 
 // ── Offscreen keepalive lifecycle (T033/T034) ────────────────────────────────────
 // Created lazily on the first active task, closed once no journal is in_progress —
@@ -1421,8 +1421,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 // ── MCP / IDE Bridge ─────────────────────────────────────────────────────────
-// Start the local HTTP bridge server so IDE/MCP clients can send commands
-// directly into handleComputerUse().
-startMcpBridge((action: ComputerAction) => handleComputerUse(action, undefined)).catch((e: unknown) => {
-  console.error("[MCP Bridge] Failed to start:", e);
+// Bridge executor reused for MCP_TOGGLE restarts
+const mcpExecutor = (action: ComputerAction) => handleComputerUse(action, undefined);
+
+// Auto-start only if user previously enabled mcpConnected
+chrome.storage.local.get('settings').then(({ settings }) => {
+  if ((settings as AppSettings | undefined)?.mcpConnected) {
+    startMcpBridge(mcpExecutor).catch((e: unknown) => console.error("[MCP Bridge] Failed to start:", e));
+  }
+}).catch(() => {});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === 'MCP_TOGGLE') {
+    (async () => {
+      if (msg.enabled) await startMcpBridge(mcpExecutor);
+      else await stopMcpBridge();
+      sendResponse({ ok: true, status: getMcpBridgeStatus() });
+    })().catch((e) => sendResponse({ ok: false, error: String(e) }));
+    return true;
+  }
+  if (msg.type === 'MCP_STATUS') {
+    sendResponse(getMcpBridgeStatus());
+    return false;
+  }
+  return false;
 });

@@ -67,7 +67,7 @@ export function App() {
             <span className="light-label">{l.label}</span>
           </span>
         ))}
-        {mcpConnected && <button className="copy-mcp" onClick={()=>navigator.clipboard.writeText(JSON.stringify({mcpServers:{'claude-free':{command:'npx',args:['-y','@modelcontextprotocol/server-everything']}}},null,2))}>Copy MCP Code</button>}
+          {mcpConnected && <button className="copy-mcp" onClick={()=>navigator.clipboard.writeText(JSON.stringify({mcpServers:{'claude-free':{command:'node',args:['/absolute/path/to/mcp-server/dist/index.js']}}},null,2))}>Copy MCP Code</button>}
       </div>
 
       {/* WCAG 1.3.1/4.1.2: primary content in a main landmark. The page needs

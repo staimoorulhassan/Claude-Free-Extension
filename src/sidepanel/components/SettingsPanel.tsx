@@ -416,7 +416,7 @@ export function SettingsPanel() {
               <span className="toggle-slider"/>
             </label>
           </div>
-          {settings.mcpConnected && <button className="copy-mcp" style={{alignSelf:'flex-start'}} onClick={()=>navigator.clipboard.writeText(JSON.stringify({mcpServers:{'claude-free':{command:'npx',args:['-y','@modelcontextprotocol/server-everything']}}},null,2))}>Copy MCP Code</button>}
+          {settings.mcpConnected && <button className="copy-mcp" style={{alignSelf:'flex-start'}} onClick={()=>navigator.clipboard.writeText(JSON.stringify({mcpServers:{'claude-free':{command:'node',args:['/absolute/path/to/mcp-server/dist/index.js']}}},null,2))}>Copy MCP Code</button>}
           <div className="toggle-row">
             <label>Fast mode <span className="toggle-hint">Low temp, pruned history, minimal tokens</span></label>
             <label className="toggle">
