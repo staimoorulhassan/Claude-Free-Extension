@@ -18,7 +18,8 @@ interface ProviderPreset {
   anthropicBaseURL?: string;
   /** When true (together with anthropicBaseURL), EVERY request — not just
    * Claude-family models — is sent untranslated to `${anthropicBaseURL}/v1/messages`.
-   * Used by the agentrouter "Anthropic endpoint" profile. */
+   * Leave false/undefined for dual-surface providers so the adapter auto-routes:
+   * Claude-family → Anthropic-native, everything else → OpenAI-translated. */
   anthropicNative?: boolean;
   defaultModel: string;
   supportsVision: boolean;
@@ -29,6 +30,10 @@ interface ProviderPreset {
    * when the user hasn't overridden it. Conservative estimates, not exact per
    * research.md §9 — precision here matters far less than "not silently infinite". */
   contextWindow: number;
+  /** Hard cap on output tokens this provider/model accepts. When set, the adapter
+   * clamps incoming max_tokens so a request never exceeds the model's max_output —
+   * otherwise the provider 400s mid-task and the agent loop stops. */
+  maxOutput?: number;
 }
 
 /** T009 fallback for providers with no matching preset (custom/unknown baseURL). */
@@ -187,15 +192,17 @@ export const PROVIDERS: Record<string, ProviderPreset> = {
     contextWindow: 128_000, // default model is gpt-4o-shaped; per-model override recommended for other picks
   },
   agentrouter: {
-    // ── AgentRouter — Anthropic endpoint (Claude Code surface) ───────────────
-    // Every message is sent UNTRANSLATED to the Anthropic-native surface at
-    // https://agentrouter.org/v1/messages (anthropicNative: true). baseURL stays
-    // on the /v1 OpenAI surface so model listing (fetchProviderModels → /v1/models)
+    // ── AgentRouter — dual-surface (Anthropic-native + OpenAI-compatible) ───
+    // Auto-routes by model family (anthropicNative left false so the adapter
+    // decides): Claude-family models pass through UNTRANSLATED to the Anthropic
+    // surface at https://agentrouter.org/v1/messages; any other model (GPT/gemini
+    // /etc.) is translated to OpenAI /chat/completions on the /v1 surface.
+    // baseURL stays on /v1 so model listing (fetchProviderModels → /v1/models)
     // and quota probes keep working.
-    // Docs: https://agentrouter.org/docs/claude-code.html
+    // Docs: https://agentrouter.org/docs/claude-code.html (Anthropic, no /v1)
+    //       https://agentrouter.org/docs/codex.html      (OpenAI, /v1)
     baseURL: 'https://agentrouter.org/v1',
     anthropicBaseURL: 'https://agentrouter.org',
-    anthropicNative: true,
     // Model IDs per https://agentrouter.org/docs/claude-code.html:
     // claude-opus-4-6 (their default), claude-opus-4-7, claude-opus-4-8.
     defaultModel: 'claude-opus-4-6',
@@ -212,6 +219,7 @@ export const PROVIDERS: Record<string, ProviderPreset> = {
       'claude-3-opus-20240229': 'claude-opus-4-8',
     },
     contextWindow: 200_000,
+    maxOutput: 128_000,
   },
   'agentrouter-openai': {
     // ── AgentRouter — OpenAI-compatible endpoint (Codex surface) ─────────────
@@ -235,6 +243,7 @@ export const PROVIDERS: Record<string, ProviderPreset> = {
       'claude-3-opus-20240229': 'gpt-5.6',
     },
     contextWindow: 200_000,
+    maxOutput: 128_000,
   },
   fireworks: {
     baseURL: 'https://api.fireworks.ai/inference/v1',
@@ -297,6 +306,7 @@ export const PROVIDERS: Record<string, ProviderPreset> = {
       'claude-3-opus-20240229': 'claude-fable-5',
     },
     contextWindow: 1_000_000,
+    maxOutput: 128_000, // claude-fable-5 max_output from live /v1/models
   },
 };
 
@@ -656,6 +666,9 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
     : '';
   const apiKey = config.apiKey ?? '';
   const defaultModel = config.defaultModel ?? preset.defaultModel ?? 'gpt-4o';
+  // Hard cap on output tokens: clamp so we never exceed the model's max_output,
+  // which otherwise 400s mid-task and stops the agent loop mid-way.
+  const maxOutput = config.maxOutput ?? preset.maxOutput;
   const modelMap = { ...(preset.modelMap ?? {}), ...(config.modelMap ?? {}) };
   const supportsVision = config.supportsVision ?? preset.supportsVision ?? true;
   const supportsTools = config.supportsTools ?? preset.supportsTools ?? true;
@@ -696,7 +709,12 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
     // send EVERY model through the native surface; otherwise only Claude-family
     // model IDs are passed through untranslated.
     if (anthropicBaseURL && (preset.anthropicNative || /^claude/i.test(resolvedModel))) {
-      const passBody = { ...ab, model: resolvedModel };
+      const passBody: Record<string, unknown> = { ...ab, model: resolvedModel };
+      // Clamp max_tokens to the provider/model's output cap (prevents a 400
+      // "max_tokens exceeds max_output" that would stop the task mid-way).
+      if (maxOutput && typeof passBody.max_tokens === 'number') {
+        passBody.max_tokens = Math.min(passBody.max_tokens, maxOutput);
+      }
       if (debug) console.log('[openai-compat] → (anthropic passthrough)', { provider: config.provider, model: resolvedModel });
       // Omit auth headers entirely when no key is configured — sending
       // `Authorization: Bearer ` or `x-api-key: ` with empty values can
@@ -742,7 +760,12 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
       messages: oaiMessages,
       stream: streaming,
     };
-    if (ab['max_tokens'] != null) oaiBody['max_tokens'] = ab['max_tokens'];
+    // Clamp max_tokens to the provider/model's output cap (prevents a 400
+    // "max_tokens exceeds max_output" that would stop the task mid-way).
+    const rawMaxTokens = ab['max_tokens'];
+    let maxTokens: number | undefined = typeof rawMaxTokens === 'number' ? rawMaxTokens : undefined;
+    if (maxOutput && maxTokens != null) maxTokens = Math.min(maxTokens, maxOutput);
+    if (maxTokens != null) oaiBody['max_tokens'] = maxTokens;
     if (ab['temperature'] != null) oaiBody['temperature'] = ab['temperature'];
     if (ab['top_p'] != null) oaiBody['top_p'] = ab['top_p'];
     if (Array.isArray(ab['stop_sequences']) && ab['stop_sequences'].length) oaiBody['stop'] = ab['stop_sequences'];

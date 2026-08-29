@@ -24,7 +24,13 @@ const FREE_PATTERN =
 interface RawModel {
   id: string;
   object?: string;
-  pricing?: { prompt?: string | number; completion?: string | number };
+  /** Provider availability flag — "force active": only list models the provider
+   * marks available (some aggregators expose unavailable/disabled models). */
+  available?: boolean;
+  /** Provider status string (e.g. "operational"). We treat non-operational as
+   * unavailable so the UI never offers a model that will 4xx mid-task. */
+  status?: string;
+  pricing?: { prompt?: string | number; completion?: string | number; billed?: boolean };
 }
 
 interface ModelsResponse {
@@ -65,8 +71,10 @@ export async function fetchProviderModels(config: ProviderConfig, fetchFn: Fetch
     // Normalise: support both { data: [...] } and { models: [...] }
     const items = (raw.data ?? raw.models ?? []) as RawModel[];
 
-    // Keep only chat-compatible models
-    const chat = items.filter(m => m.id && !NON_CHAT.test(m.id));
+    // Keep only chat-compatible, currently-active models ("force active"): drop
+    // embeddings/non-chat and any model the provider marks unavailable or
+    // non-operational so the UI never offers one that 4xx mid-task.
+    const chat = items.filter(m => m.id && !NON_CHAT.test(m.id) && m.available !== false && m.status !== 'unavailable' && m.status !== 'disabled');
     if (chat.length === 0) return { free: [], paid: [] };
 
     const allFree = ALL_FREE.has(config.provider);
@@ -77,9 +85,10 @@ export async function fetchProviderModels(config: ProviderConfig, fetchFn: Fetch
       if (allFree) {
         free.push(m.id);
       } else if (m.pricing !== undefined) {
-        // OpenRouter and a few others provide explicit pricing
-        const cost = parseFloat(String(m.pricing.prompt ?? '1'));
-        (cost === 0 ? free : paid).push(m.id);
+        // OpenRouter and a few others provide explicit pricing; aggregators like
+        // novarouter mark free models with `pricing.billed === false`.
+        const isFree = m.pricing.billed === false || parseFloat(String(m.pricing.prompt ?? '1')) === 0;
+        (isFree ? free : paid).push(m.id);
       } else {
         // Heuristic: classify by well-known model-name patterns
         (FREE_PATTERN.test(m.id) ? free : paid).push(m.id);

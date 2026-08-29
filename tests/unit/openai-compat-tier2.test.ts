@@ -222,17 +222,16 @@ describe('createOpenAICompatibleFetch — AgentRouter Anthropic passthrough', ()
     expect(requestInit.headers['anthropic-version']).toBe('2023-06-01');
   });
 
-  it('routes non-Claude models through the native /v1/messages surface too (Anthropic endpoint profile)', async () => {
+  it('auto-routes non-Claude models through OpenAI /chat/completions (dual-surface)', async () => {
     const mockFetch = vi.fn().mockResolvedValue(
-      new Response(sseFrom([JSON.stringify({ type: 'message_stop' })]), {
+      new Response(sseFrom([JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })]), {
         status: 200,
         headers: { 'Content-Type': 'text/event-stream' },
       }),
     );
     vi.stubGlobal('fetch', mockFetch);
 
-    // The `agentrouter` preset is the Anthropic-native profile: every model —
-    // including GPT/GLM — is sent untranslated to /v1/messages.
+    // `agentrouter` is now dual-surface: Claude → Anthropic, others → OpenAI
     const customFetch = createOpenAICompatibleFetch({ ...AGENTROUTER_CONFIG, defaultModel: 'gpt-5.6' });
     await customFetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -243,10 +242,8 @@ describe('createOpenAICompatibleFetch — AgentRouter Anthropic passthrough', ()
       }),
     });
 
-    const [calledUrl, requestInit] = mockFetch.mock.calls[0];
-    expect(calledUrl).toBe('https://agentrouter.org/v1/messages');
-    const sentBody = JSON.parse(requestInit.body as string);
-    expect(sentBody.model).toBe('gpt-5.6');
+    const [calledUrl] = mockFetch.mock.calls[0];
+    expect(calledUrl).toBe('https://agentrouter.org/v1/chat/completions');
   });
 });
 

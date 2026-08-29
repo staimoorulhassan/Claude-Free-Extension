@@ -142,3 +142,96 @@ describe('createOpenAICompatibleFetch — extra header merge', () => {
     expect(headers['Comet-Workspace']).toBeUndefined();
   });
 });
+
+describe('createOpenAICompatibleFetch — dual-surface auto-routing (agentrouter)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('routes a non-Claude default model to the OpenAI /chat/completions surface', async () => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }], usage: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', mockFetch);
+
+    const customFetch = createOpenAICompatibleFetch({ provider: 'agentrouter', apiKey: 'ar-key', defaultModel: 'gpt-5.6' });
+    await customFetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'gpt-5.6', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+
+    const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://agentrouter.org/v1/chat/completions');
+    const body = JSON.parse(init.body as string) as Record<string, unknown>;
+    expect(body.model).toBe('gpt-5.6');
+  });
+});
+
+describe('createOpenAICompatibleFetch — max_tokens clamping (no mid-task 400)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('clamps max_tokens to maxOutput on the OpenAI-translated surface', async () => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }], usage: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', mockFetch);
+
+    const customFetch = createOpenAICompatibleFetch({
+      provider: 'custom', apiKey: 'k', baseURL: 'https://mock.example.com/v1', defaultModel: 'm', maxOutput: 1000,
+    });
+    await customFetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 5000, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+
+    const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://mock.example.com/v1/chat/completions');
+    const body = JSON.parse(init.body as string) as Record<string, unknown>;
+    expect(body.max_tokens).toBe(1000);
+  });
+
+  it('clamps max_tokens to maxOutput on the Anthropic-native passthrough surface', async () => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', mockFetch);
+
+    const customFetch = createOpenAICompatibleFetch({ provider: 'agentrouter', apiKey: 'ar-key', maxOutput: 1000 });
+    await customFetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'claude-opus-4-6', max_tokens: 5000, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+
+    const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://agentrouter.org/v1/messages');
+    const body = JSON.parse(init.body as string) as Record<string, unknown>;
+    expect(body.max_tokens).toBe(1000);
+  });
+
+  it('leaves max_tokens untouched when it is within the cap', async () => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }], usage: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', mockFetch);
+
+    const customFetch = createOpenAICompatibleFetch({
+      provider: 'custom', apiKey: 'k', baseURL: 'https://mock.example.com/v1', defaultModel: 'm', maxOutput: 1000,
+    });
+    await customFetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 500, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+
+    const body = JSON.parse((mockFetch.mock.calls[0] as [string, RequestInit])[1].body as string) as Record<string, unknown>;
+    expect(body.max_tokens).toBe(500);
+  });
+});

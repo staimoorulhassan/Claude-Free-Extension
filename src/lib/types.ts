@@ -97,6 +97,10 @@ export interface ProviderConfig {
    * pruning in compressForApi (see spec 001-claude-free-extension FR-015). Falls back to the
    * existing message-count heuristic when absent. */
   contextWindow?: number;
+  /** Hard cap on output tokens this provider/model accepts (max_output). When set, the
+   * OpenAI-compat adapter clamps incoming max_tokens so a request never exceeds the
+   * model's output cap — otherwise the provider 400s mid-task and the agent loop stops. */
+  maxOutput?: number;
   /** Arbitrary extra headers merged into every request to this provider's
    * OpenAI-compatible surface (e.g. Opik's Comet-Workspace, OpenRouter's
    * HTTP-Referer). Values must be plain strings; user-supplied headers win
