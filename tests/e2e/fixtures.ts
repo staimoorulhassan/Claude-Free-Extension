@@ -26,7 +26,13 @@ export const test = base.extend<{ context: BrowserContext; extensionId: string }
   },
   extensionId: async ({ context }, use) => {
     let [background] = context.serviceWorkers();
-    if (!background) background = await context.waitForEvent('serviceworker');
+    if (!background) background = await context.waitForEvent('serviceworker', { timeout: 30000 });
+    // Retry once if context closed during parallel load
+    if (!background) {
+      await new Promise(r => setTimeout(r, 1000));
+      [background] = context.serviceWorkers();
+      if (!background) background = await context.waitForEvent('serviceworker', { timeout: 30000 });
+    }
     const extensionId = background.url().split('/')[2];
     await use(extensionId);
   },
