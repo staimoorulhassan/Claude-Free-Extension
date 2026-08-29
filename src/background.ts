@@ -6,7 +6,7 @@
 import {
   createOrJoinGroup, setGroupState, getGroupId, forgetGroup, ensureExtensionGroup,
   getExtensionGroupId, isExtensionGroupId, isExtensionTrackedGroup,
-  isTabInExtensionGroup, clearExtensionGroup,
+  isTabInExtensionGroup, clearExtensionGroup, restoreExtensionGroup,
 } from './lib/tabGroups';
 import {
   newJournal, writeJournal, readJournal, completeJournal, abortJournal,
@@ -109,6 +109,10 @@ async function verifyJournalTabExists(journal: ExecutionJournal): Promise<boolea
 }
 
 resumeInProgressTasksOnStartup().catch(() => {});
+// Re-hydrate the extension group id so an MV3 service-worker restart mid-session
+// reuses the SAME group, while a fresh browser session (storage.session cleared)
+// always gets a brand-new group.
+restoreExtensionGroup().catch(() => {});
 
 chrome.commands.onCommand.addListener((command) => {
   if (command === 'toggle-side-panel') {
