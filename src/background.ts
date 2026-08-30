@@ -659,41 +659,30 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
   switch (action.action) {
 
     case 'screenshot': {
-      await broadcastToWebTabs({ type: 'HIDE_FOR_TOOL_USE' });
-      await new Promise(r => setTimeout(r, 50));
-
-      let base64: string;
-      let mediaType = 'image/jpeg';
+      // Blank screenshot fix: captureVisibleTab is more reliable than CDP clip
+      // which can return white when DPR/clip mismatches or page is mid-paint after scroll.
+      let base64 = '';
+      const mediaType = 'image/jpeg';
       try {
-        // Issue 4: get DPR and viewport so we can normalise to CSS pixels
-        const metrics = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: () => ({
-            dpr: window.devicePixelRatio || 1,
-            w: document.documentElement.clientWidth || window.innerWidth,
-            h: document.documentElement.clientHeight || window.innerHeight,
-          }),
-        });
-        const { dpr = 1, w = 1280, h = 800 } =
-          (metrics[0]?.result as { dpr: number; w: number; h: number }) ?? {};
-
-        // clip.scale = 1/dpr forces output at CSS-pixel resolution so the
-        // coordinates the AI sends back match what CDP Input.* expects
-        const shot = await cdp(tabId, 'Page.captureScreenshot', {
-          format: 'jpeg',
-          quality: 70,
-          captureBeyondViewport: false,
-          clip: { x: 0, y: 0, width: w, height: h, scale: 1 / dpr },
-        }) as { data: string };
-        base64 = shot.data;
-      } catch {
-        // Fallback: captureVisibleTab with explicit windowId (avoids activeTab issue)
         const tab = await chrome.tabs.get(tabId);
-        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId!, { format: 'jpeg', quality: 70 });
+        // Wait a frame so post-scroll paints settle
+        await new Promise(r => setTimeout(r, 120));
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId!, { format: 'jpeg', quality: 80 });
         base64 = dataUrl.split(',')[1] ?? '';
+        // If captureVisibleTab returned tiny/empty, fall back to CDP without clip
+        if (base64.length < 1000) throw new Error('captureVisibleTab too small, trying CDP');
+      } catch {
+        try {
+          const shot = await cdp(tabId, 'Page.captureScreenshot', {
+            format: 'jpeg',
+            quality: 80,
+            captureBeyondViewport: false,
+          }) as { data: string };
+          base64 = shot.data;
+        } catch {
+          return [{ type: 'text', text: 'Screenshot failed — tab may not be capturable' }];
+        }
       }
-
-      await broadcastToWebTabs({ type: 'SHOW_AFTER_TOOL_USE' });
       return [{ type: 'image', source: { type: 'base64', media_type: mediaType, data: base64 } }];
     }
 
@@ -1164,24 +1153,18 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
 
       if (action.include_vision) {
         try {
-          await broadcastToWebTabs({ type: 'HIDE_FOR_TOOL_USE' });
-          await new Promise(r => setTimeout(r, 50));
-          const metrics = await chrome.scripting.executeScript({
-            target: { tabId },
-            func: () => ({
-              dpr: window.devicePixelRatio || 1,
-              w: document.documentElement.clientWidth || window.innerWidth,
-              h: document.documentElement.clientHeight || window.innerHeight,
-            }),
-          });
-          const { dpr = 1, w = 1280, h = 800 } = (metrics[0]?.result as { dpr: number; w: number; h: number }) ?? {};
-          const shot = await cdp(tabId, 'Page.captureScreenshot', {
-            format: 'jpeg', quality: 70, captureBeyondViewport: false,
-            clip: { x: 0, y: 0, width: w, height: h, scale: 1 / dpr },
-          }) as { data: string };
-          blocks.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: shot.data } });
-          await broadcastToWebTabs({ type: 'SHOW_AFTER_TOOL_USE' });
-        } catch { /* vision is best-effort; text state above is still returned */ }
+          await new Promise(r => setTimeout(r, 120));
+          const tab = await chrome.tabs.get(tabId);
+          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId!, { format: 'jpeg', quality: 80 });
+          const b64 = dataUrl.split(',')[1] ?? '';
+          if (b64.length > 1000) blocks.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } });
+          else throw new Error('fallback to CDP');
+        } catch {
+          try {
+            const shot = await cdp(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 80, captureBeyondViewport: false }) as { data: string };
+            blocks.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: shot.data } });
+          } catch { /* vision is best-effort */ }
+        }
       }
 
       return blocks;
