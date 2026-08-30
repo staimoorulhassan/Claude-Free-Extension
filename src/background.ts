@@ -538,7 +538,7 @@ const KEY_MAP: Record<string, KeyInfo> = {
   'F11': { key: 'F11', code: 'F11' }, 'F12': { key: 'F12', code: 'F12' },
 };
 
-// ── Computer use action types ─────────────────────────────────────────────────
+  // ── Computer use action types ─────────────────────────────────────────────────
 
 interface ComputerAction {
   action: string;
@@ -564,6 +564,11 @@ interface ComputerAction {
   query?: string;
   domain?: string;
   max_chars?: number;
+  // ── Batch ad-uploading additions ──────────────────────────────────────────
+  field_values?: Record<string, string>;
+  media_files?: string[];
+  validation_rules?: Array<{ field_name: string; rule: string; param?: number }>;
+  prefill_data?: Record<string, string>;
 }
 
 interface ComputerToolResult {
@@ -823,7 +828,145 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
       const deltaY = action.direction === 'up' ? -delta : action.direction === 'down' ? delta : 0;
       const deltaX = action.direction === 'left' ? -delta : action.direction === 'right' ? delta : 0;
       await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX, deltaY, modifiers: 0 });
+      await waitForSettlement(tabId);
       return [{ type: 'text', text: `Scrolled ${action.direction}` }];
+    }
+
+    // ── Batch ad-uploading actions ──────────────────────────────────────
+    case 'collect_all_fields': {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN' as chrome.scripting.ExecutionWorld,
+        func: () => {
+          const fields: Array<Record<string, unknown>> = [];
+          const els = document.querySelectorAll('input, textarea, select, [contenteditable="true"]');
+          els.forEach((el, idx) => {
+            const inp = el as HTMLInputElement;
+            if (inp.type === 'hidden' || inp.type === 'submit' || inp.type === 'button') return;
+            const label = (document.querySelector(`label[for="${inp.id}"]`)?.textContent || inp.placeholder || inp.name || `field_${idx}`).trim().slice(0, 80);
+            const rect = el.getBoundingClientRect();
+            fields.push({ index: idx, name: inp.name || inp.id || `field_${idx}`, label, type: inp.type || el.tagName.toLowerCase(), selector: inp.id ? `#${inp.id}` : `[name="${inp.name}"]`, required: inp.required, value: inp.value || '', visible: rect.width > 0 && rect.height > 0, x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) });
+          });
+          // Also capture file inputs separately
+          const fileInputs = document.querySelectorAll('input[type="file"]');
+          const files: Array<Record<string, unknown>> = [];
+          fileInputs.forEach((el) => { const inp = el as HTMLInputElement; files.push({ name: inp.name || inp.id, selector: inp.id ? `#${inp.id}` : `input[type="file"]`, accept: inp.accept || '' }); });
+          // Full page text for verification
+          const pageText = (document.body?.innerText || '').slice(0, 8000);
+          return { fields, fileInputs: files, pageText, url: location.href, title: document.title };
+        },
+      });
+      const data = results[0]?.result as { fields: unknown[]; fileInputs: unknown[]; pageText: string; url: string; title: string } | null;
+      return [{ type: 'text', text: JSON.stringify(data, null, 2) }];
+    }
+
+    case 'fill_form_batch': {
+      const values = (action.field_values || action.prefill_data || {}) as Record<string, string>;
+      if (!Object.keys(values).length) return [{ type: 'text', text: 'Error: field_values or prefill_data required' }];
+      const res = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN' as chrome.scripting.ExecutionWorld,
+        func: (vals: Record<string, string>) => {
+          const filled: string[] = []; const failed: string[] = [];
+          for (const [sel, val] of Object.entries(vals)) {
+            let el: HTMLElement | null = null;
+            // Try id, name, then generic selector
+            el = (document.getElementById(sel.replace(/^#/, '')) as HTMLElement) || document.querySelector(sel) as HTMLElement || document.querySelector(`[name="${sel}"]`) as HTMLElement;
+            if (!el) { failed.push(sel); continue; }
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'select') { (el as HTMLSelectElement).value = val; } else if ((el as HTMLInputElement).type === 'checkbox' || (el as HTMLInputElement).type === 'radio') { (el as HTMLInputElement).checked = val === 'true' || val === '1'; } else { (el as HTMLInputElement).value = val; }
+            el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+            filled.push(sel);
+          }
+          // Return verification: all field values + page text snapshot
+          const allFields: Record<string, string> = {};
+          document.querySelectorAll('input, textarea, select').forEach((e) => { const inp = e as HTMLInputElement; const k = inp.name || inp.id || ''; if (k) allFields[k] = inp.value || ''; });
+          return { filled, failed, allFields, pageText: (document.body?.innerText || '').slice(0, 4000) };
+        },
+        args: [values],
+      });
+      await waitForSettlement(tabId);
+      return [{ type: 'text', text: JSON.stringify(res[0]?.result ?? {}, null, 2) }];
+    }
+
+    case 'upload_media': {
+      const files = (action.media_files || []) as string[];
+      if (!files.length) return [{ type: 'text', text: 'Error: media_files required (data URLs)' }];
+      // File upload via DataTransfer needs to run in MAIN world
+      const uploadRes = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN' as chrome.scripting.ExecutionWorld,
+        func: async (dataUrls: string[]) => {
+          const input = document.querySelector('input[type="file"]') as HTMLInputElement | null;
+          if (!input) return { error: 'No file input found on page' };
+          const dt = new DataTransfer();
+          for (const url of dataUrls) {
+            try {
+              const res = await fetch(url);
+              const blob = await res.blob();
+              const name = `image_${Date.now()}_${Math.random().toString(36).slice(2,6)}.${blob.type.split('/')[1] || 'jpg'}`;
+              dt.items.add(new File([blob], name, { type: blob.type }));
+            } catch (e) { return { error: `Failed to fetch data URL: ${(e as Error).message}` }; }
+          }
+          input.files = dt.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          return { ok: true, count: dt.files.length, fileInput: input.name || input.id };
+        },
+        args: [files],
+      });
+      await waitForSettlement(tabId);
+      return [{ type: 'text', text: JSON.stringify(uploadRes[0]?.result ?? {}, null, 2) }];
+    }
+
+    case 'validate_form': {
+      const rules = (action.validation_rules || []) as Array<{ field_name: string; rule: string; param?: number }>;
+      const vRes = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (r: Array<{ field_name: string; rule: string; param?: number }>) => {
+          const results: Array<Record<string, unknown>> = [];
+          const pageText = (document.body?.innerText || '').slice(0, 4000);
+          // Collect all current values
+          const values: Record<string, string> = {};
+          document.querySelectorAll('input, textarea, select').forEach((e) => { const inp = e as HTMLInputElement; const k = inp.name || inp.id || ''; if (k) values[k] = inp.value || ''; });
+          if (!r.length) {
+            // Auto-validate: check required fields + collect page text for LLM verification
+            const required = [...document.querySelectorAll('[required]')].map((e) => { const inp = e as HTMLInputElement; return { name: inp.name || inp.id, value: inp.value || '', valid: !!inp.value }; });
+            return { values, required, pageText, url: location.href };
+          }
+          for (const rule of r) {
+            const val = values[rule.field_name] || '';
+            let pass = false;
+            if (rule.rule === 'not_empty') pass = val.trim().length > 0;
+            else if (rule.rule === 'email') pass = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val);
+            else if (rule.rule === 'number') pass = !isNaN(Number(val)) && val !== '';
+            else if (rule.rule === 'min_length') pass = val.length >= (rule.param ?? 0);
+            results.push({ field: rule.field_name, rule: rule.rule, value: val.slice(0, 100), pass });
+          }
+          return { checks: results, values, pageText };
+        },
+        args: [rules],
+      });
+      return [{ type: 'text', text: JSON.stringify(vRes[0]?.result ?? {}, null, 2) }];
+    }
+
+    case 'auto_submit': {
+      const sRes = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN' as chrome.scripting.ExecutionWorld,
+        func: () => {
+          const btn = document.querySelector('button[type="submit"], input[type="submit"], button:has-text("Publish"), button:has-text("Post"), [role="button"][aria-label*="submit" i]') as HTMLElement
+            || [...document.querySelectorAll('button')].find(b => /publish|post|submit|create|list/i.test(b.textContent || '')) as HTMLElement | undefined;
+          if (btn) { btn.click(); return { clicked: btn.textContent?.trim().slice(0,40) || btn.tagName, method: 'click' }; }
+          const form = document.querySelector('form') as HTMLFormElement | null;
+          if (form) { form.requestSubmit ? form.requestSubmit() : form.submit(); return { clicked: 'form.submit', method: 'form' }; }
+          return { error: 'No submit button or form found' };
+        },
+      });
+      await waitForSettlement(tabId);
+      // Verify submission via page text + URL change
+      const verify = await chrome.scripting.executeScript({ target: { tabId }, func: () => ({ url: location.href, title: document.title, pageText: (document.body?.innerText || '').slice(0, 3000) }) });
+      return [{ type: 'text', text: JSON.stringify({ submit: sRes[0]?.result, verify: verify[0]?.result }, null, 2) }];
     }
 
     case 'left_click_drag': {

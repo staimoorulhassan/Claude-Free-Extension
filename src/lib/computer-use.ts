@@ -27,12 +27,43 @@ export interface ComputerAction {
   query?: string;             // web_search: search query; find: natural-language element query
   domain?: string;            // discover_site: site to analyze without navigating
   max_chars?: number;         // web_fetch / get_page_text: output cap
+  // ── Batch ad-uploading additions (spec 001-claude-free-extension FR-021) ───
+  field_values?: Record<string, string>;  // fill_form_batch: { fieldKey: valueToFill }
+  media_files?: string[];                 // upload_media: list of data URLs or file paths
+  form_fields?: Array<{                   // collect_all_fields: requested field metadata
+    name: string;
+    label: string;
+    type: string;
+    selector: string;
+    required: boolean;
+  }>;
+  validation_rules?: Array<{              // validate_form: rules for the AI to check
+    field_name: string;
+    rule: 'not_empty' | 'email' | 'number' | 'min_length';
+    param?: number;
+  }>;
+  prefill_data?: Record<string, string>; // prefilled form values from extension storage
 }
 
 export interface ComputerToolResult {
   type: 'text' | 'image';
   text?: string;
   source?: { type: 'base64'; media_type: string; data: string };
+}
+
+export interface FormFieldInfo {
+  name: string;
+  label: string;
+  type: string;
+  selector: string;
+  required: boolean;
+  ref_id?: string;
+}
+
+export interface ValidationRule {
+  field_name: string;
+  rule: 'not_empty' | 'email' | 'number' | 'min_length';
+  param?: number;
 }
 
 export async function executeComputerAction(action: ComputerAction): Promise<ComputerToolResult[]> {
@@ -85,6 +116,9 @@ export const COMPUTER_TOOL = {
           'left_click', 'right_click', 'double_click', 'middle_click',
           'click_element', 'type', 'type_text', 'key', 'scroll', 'left_click_drag', 'wait',
           'execute_js', 'manage_tabs', 'ask_user',
+          // ── Batch ad-uploading actions (FR-021) ───────────────────────────
+          'collect_all_fields', 'fill_form_batch', 'upload_media',
+          'validate_form', 'auto_submit',
         ],
         description: 'Action to perform.',
       },
@@ -172,6 +206,27 @@ export const COMPUTER_TOOL = {
       requires_manual_action: {
         type: 'boolean',
         description: 'True if the user must physically do something (CAPTCHA, 2FA, confirm a payment) vs. just answer a question (action="ask_user")',
+      },
+      field_values: {
+        type: 'object',
+        description: 'Map of field selector/name to value (action="fill_form_batch"). Values are typed into matching form inputs in one pass.',
+      },
+      media_files: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'List of data URLs (data:image/...) or file paths for upload (action="upload_media").',
+      },
+      form_fields: {
+        type: 'array',
+        description: 'Field metadata from collect_all_fields: name, label, type, selector, required.',
+      },
+      validation_rules: {
+        type: 'array',
+        description: 'Validation rules (action="validate_form"): field_name, rule ("not_empty"|"email"|"number"|"min_length"), optional param.',
+      },
+      prefill_data: {
+        type: 'object',
+        description: 'Prefilled form values stored in extension storage, merged with field_values (action="fill_form_batch").',
       },
     },
     required: ['action'],
