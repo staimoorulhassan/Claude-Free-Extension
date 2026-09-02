@@ -11,7 +11,7 @@ import { generateId } from './storage';
 
 const MEMORY_PREFIX = 'memory:';
 
-function storageGet(keys: string[]): Promise<Record<string, unknown>> {
+function storageGet(keys: string[] | null): Promise<Record<string, unknown>> {
   if (typeof chrome === 'undefined' || !chrome.storage?.local) {
     return Promise.resolve({});
   }
@@ -98,7 +98,9 @@ export async function getMemory(key: string): Promise<MemoryEntry | null> {
  * Get all memory entries, optionally filtered by category.
  */
 export async function getAllMemories(category?: MemoryEntry['category']): Promise<MemoryEntry[]> {
-  const all = await storageGet([]);
+  // Must be null, not []: chrome.storage.local.get([]) resolves to {}, so this
+  // returned no memories at all and the whole memory feature was inert.
+  const all = await storageGet(null);
   const entries: MemoryEntry[] = [];
   
   for (const [key, value] of Object.entries(all)) {

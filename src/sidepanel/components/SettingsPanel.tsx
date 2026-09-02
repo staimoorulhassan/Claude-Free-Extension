@@ -332,7 +332,7 @@ export function SettingsPanel() {
             <div className="toggle-row">
               <label>
                 Ask for approval before each action
-                <span className="toggle-hint">Show a confirmation card before the agent runs any browser action</span>
+                <span className="toggle-hint">Confirm before actions that change the page. Reads (screenshot, page text, search) run without asking. Boss mode skips this entirely.</span>
               </label>
               <label className="toggle">
                 <input
@@ -349,7 +349,7 @@ export function SettingsPanel() {
           <div className="toggle-row">
             <label>
               Boss mode
-              <span className="toggle-hint">Maximum-authority system prompt; the agent glow turns red while working</span>
+              <span className="toggle-hint">Full authority: no approval pauses, no clarifying questions — the agent plans silently and finishes the task. Glow turns red while working.</span>
             </label>
             <label className="toggle">
               <input

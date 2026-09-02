@@ -857,15 +857,77 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
         world: 'MAIN' as chrome.scripting.ExecutionWorld,
         func: (vals: Record<string, string>) => {
           const filled: string[] = []; const failed: string[] = [];
-          for (const [sel, val] of Object.entries(vals)) {
-            let el: HTMLElement | null = null;
-            // Try id, name, then generic selector
-            el = (document.getElementById(sel.replace(/^#/, '')) as HTMLElement) || document.querySelector(sel) as HTMLElement || document.querySelector(`[name="${sel}"]`) as HTMLElement;
-            if (!el) { failed.push(sel); continue; }
+          const norm = (s: string) => s.toLowerCase().replace(/[\s_:*]+/g, '');
+
+          const isControl = (el: Element | null): el is HTMLElement => {
+            if (!el) return false;
             const tag = el.tagName.toLowerCase();
-            if (tag === 'select') { (el as HTMLSelectElement).value = val; } else if ((el as HTMLInputElement).type === 'checkbox' || (el as HTMLInputElement).type === 'radio') { (el as HTMLInputElement).checked = val === 'true' || val === '1'; } else { (el as HTMLInputElement).value = val; }
-            el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
-            filled.push(sel);
+            return tag === 'input' || tag === 'textarea' || tag === 'select'
+              || (el as HTMLElement).isContentEditable === true;
+          };
+          const q = (sel: string): HTMLElement | null => {
+            try { return document.querySelector(sel) as HTMLElement | null; } catch { return null; }
+          };
+
+          const resolve = (key: string): HTMLElement | null => {
+            const bare = key.replace(/^#/, '');
+            const byId = document.getElementById(bare);
+            if (isControl(byId)) return byId;
+            const byName = q(`[name="${CSS.escape(bare)}"]`);
+            if (isControl(byName)) return byName;
+            // Only trust a raw CSS selector if it resolves to a real form control —
+            // a bare key like "title" otherwise matched <title> in <head>.
+            const bySel = q(key);
+            if (isControl(bySel)) return bySel;
+            const target = norm(bare);
+            const controls = [...document.querySelectorAll('input, textarea, select, [contenteditable="true"]')] as HTMLElement[];
+            return controls.find(el => {
+              const inp = el as HTMLInputElement;
+              if (inp.type === 'hidden' || inp.type === 'submit' || inp.type === 'button') return false;
+              const labelEl = inp.id ? document.querySelector(`label[for="${CSS.escape(inp.id)}"]`) : null;
+              const label = `${labelEl?.textContent || ''} ${inp.placeholder || ''} ${el.getAttribute('aria-label') || ''} ${inp.name || ''} ${inp.id || ''}`;
+              return norm(label).includes(target);
+            }) ?? null;
+          };
+
+          // React/Vue keep their own copy of the value: assigning el.value directly
+          // bypasses their setter, so the framework re-renders the old value and the
+          // site submits an empty field. Go through the native prototype setter.
+          const setValue = (el: HTMLElement, val: string) => {
+            const proto = el instanceof HTMLTextAreaElement
+              ? HTMLTextAreaElement.prototype
+              : el instanceof HTMLSelectElement
+                ? HTMLSelectElement.prototype
+                : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (setter) setter.call(el, val);
+            else (el as HTMLInputElement).value = val;
+          };
+
+          for (const [key, val] of Object.entries(vals)) {
+            const el = resolve(key);
+            if (!el) { failed.push(key); continue; }
+            el.scrollIntoView({ block: 'center' });
+            (el as HTMLInputElement).focus?.();
+            const tag = el.tagName.toLowerCase();
+            const type = (el as HTMLInputElement).type;
+            if (el.isContentEditable) {
+              el.textContent = val;
+            } else if (type === 'checkbox' || type === 'radio') {
+              (el as HTMLInputElement).checked = val === 'true' || val === '1' || val === 'on';
+            } else if (tag === 'select') {
+              const opts = [...(el as HTMLSelectElement).options];
+              const match = opts.find(o => o.value === val) ?? opts.find(o => norm(o.textContent || '') === norm(val)) ?? opts.find(o => norm(o.textContent || '').includes(norm(val)));
+              if (match) (el as HTMLSelectElement).value = match.value;
+              else { failed.push(key); continue; }
+            } else {
+              setValue(el, val);
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+            (el as HTMLInputElement).blur?.();
+            filled.push(key);
           }
           // Return verification: all field values + page text snapshot
           const allFields: Record<string, string> = {};
@@ -944,9 +1006,20 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
         target: { tabId },
         world: 'MAIN' as chrome.scripting.ExecutionWorld,
         func: () => {
-          const btn = document.querySelector('button[type="submit"], input[type="submit"], button:has-text("Publish"), button:has-text("Post"), [role="button"][aria-label*="submit" i]') as HTMLElement
-            || [...document.querySelectorAll('button')].find(b => /publish|post|submit|create|list/i.test(b.textContent || '')) as HTMLElement | undefined;
-          if (btn) { btn.click(); return { clicked: btn.textContent?.trim().slice(0,40) || btn.tagName, method: 'click' }; }
+          // `button:has-text(...)` is a Playwright pseudo-class, not CSS —
+          // querySelector threw SyntaxError and auto_submit never worked.
+          const labelRe = /publish|post ad|post|submit|create|list|save|continue|next|send/i;
+          const btn = (document.querySelector('button[type="submit"], input[type="submit"], [role="button"][aria-label*="submit" i]') as HTMLElement | null)
+            || ([...document.querySelectorAll('button, [role="button"], input[type="button"], a[href="#"]')]
+                  .find(b => {
+                    const el = b as HTMLElement;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width === 0 || rect.height === 0) return false;
+                    if ((el as HTMLButtonElement).disabled) return false;
+                    const label = `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${(el as HTMLInputElement).value || ''}`;
+                    return labelRe.test(label);
+                  }) as HTMLElement | undefined);
+          if (btn) { btn.click(); return { clicked: btn.textContent?.trim().slice(0,40) || btn.getAttribute('aria-label') || btn.tagName, method: 'click' }; }
           const form = document.querySelector('form') as HTMLFormElement | null;
           if (form) { form.requestSubmit ? form.requestSubmit() : form.submit(); return { clicked: 'form.submit', method: 'form' }; }
           return { error: 'No submit button or form found' };

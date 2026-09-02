@@ -114,11 +114,34 @@ export async function completeStep(
 }
 
 /**
+ * Record the plan the agent produced (step count + summary) once it is known.
+ * createProgress() runs before the model has said anything, so totalSteps starts
+ * at 0 and is filled in here from the agent's first reply.
+ */
+export async function setPlanSteps(
+  taskId: string,
+  totalSteps: number,
+  planSummary?: string,
+): Promise<TaskProgress | null> {
+  const progress = await getProgress(taskId);
+  if (!progress) return null;
+
+  progress.totalSteps = Math.max(progress.totalSteps, totalSteps);
+  if (planSummary) progress.planSummary = planSummary;
+  progress.updatedAt = Date.now();
+
+  await storageSet({ [PROGRESS_PREFIX + taskId]: progress });
+  return progress;
+}
+
+/**
  * Get progress for a task.
  */
 export async function getProgress(taskId: string): Promise<TaskProgress | null> {
-  const all = await storageGet([]);
+  // chrome.storage.local.get([]) resolves to {} — an empty key list fetches
+  // nothing, so this always returned null and every progress read was dead.
   const key = PROGRESS_PREFIX + taskId;
+  const all = await storageGet([key]);
   const value = all[key];
   return (value as TaskProgress) ?? null;
 }
@@ -142,7 +165,7 @@ export async function buildProgressContext(taskId: string): Promise<string> {
   const elapsedMin = Math.round(elapsed / 60000);
   
   const lines = [
-    `[TASK PROGRESS - Step ${progress.currentStep}/${progress.totalSteps} - ${elapsedMin} min elapsed]`,
+    `[TASK PROGRESS - Step ${progress.currentStep}${progress.totalSteps > 0 ? `/${progress.totalSteps}` : ''} - ${elapsedMin} min elapsed]`,
     `Plan: ${progress.planSummary}`,
     `Current: ${progress.currentStepDescription}`,
   ];

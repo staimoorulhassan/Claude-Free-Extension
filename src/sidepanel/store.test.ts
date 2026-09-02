@@ -619,7 +619,7 @@ describe('useStore.sendMessage — agent loop timeout & debug logging', () => {
     await useStore.getState().sendMessage([{ type: 'text', text: 'hello' }]);
 
     expect(useStore.getState().error).toBe(
-      'Agent session timed out after 10 minutes. Long tasks may need to be split.',
+      'Agent session timed out after 10 minutes. Raise "Task timeout" in Settings, or split the task.',
     );
     expect(useStore.getState().isStreaming).toBe(false);
     expect(customFetchMock).toHaveBeenCalledTimes(2);
@@ -645,7 +645,7 @@ describe('useStore.sendMessage — agent loop timeout & debug logging', () => {
     await useStore.getState().sendMessage([{ type: 'text', text: 'hello' }]);
 
     expect(useStore.getState().error).toBe(
-      'Agent session timed out after 10 minutes. Long tasks may need to be split.',
+      'Agent session timed out after 10 minutes. Raise "Task timeout" in Settings, or split the task.',
     );
     expect(logSpy).not.toHaveBeenCalled();
   });

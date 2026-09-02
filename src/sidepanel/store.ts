@@ -11,7 +11,7 @@ import { detectPattern, selectStrategy } from '@/lib/tokenOptimizer';
 import { createSteelManager } from '@/lib/steel-session';
 import type { SteelSession } from '@/lib/steel-client';
 import { buildMemoryContext, saveMemory } from '@/lib/memory';
-import { createProgress, updateProgress, completeStep, getProgress, deleteProgress, buildProgressContext, parsePlanFromText } from '@/lib/progress';
+import { createProgress, updateProgress, completeStep, getProgress, deleteProgress, buildProgressContext, parsePlanFromText, setPlanSteps } from '@/lib/progress';
 
 export interface PendingApproval {
   blocks: ToolUseBlock[];
@@ -436,6 +436,9 @@ export async function* streamWithRetry(
         yieldedThisAttempt = true;
         yield ev;
       }
+      // A 200 with an empty body (flaky free endpoints do this) yields nothing and
+      // would surface as a blank reply. Nothing was delivered, so a retry is safe.
+      if (!yieldedThisAttempt) throw new Error('Provider returned an empty stream (503-like)');
       if (debugMode && attempt > 0) console.log(`[Retry] Success on attempt ${attempt + 1}`);
       return; // Success
     } catch (e) {
@@ -474,6 +477,34 @@ export async function* streamWithRetry(
   
   throw lastError || new Error('Unknown stream error');
 }
+
+/**
+ * Actions that only read state. They never need an approval pause — gating them
+ * cost one user click per round for zero safety benefit.
+ */
+const READ_ONLY_ACTIONS = new Set([
+  'screenshot', 'read_page', 'read_page_state', 'get_page_text', 'find', 'tabs_context',
+  'web_search', 'web_fetch', 'discover_site', 'sitemap_urls',
+  'wait', 'scroll', 'collect_all_fields', 'validate_form',
+]);
+
+/**
+ * Batch form-filling contract. Without this the model falls back to a
+ * read_page_state → type_text loop per field, which costs one full round-trip
+ * (plus an approval pause) per input and makes a 15-field ad form take minutes.
+ */
+const FORM_FLOW_PROMPT: string[] = [
+  'FORM FILLING — ALWAYS USE THE BATCH ACTIONS. Never type field-by-field.',
+  '  collect_all_fields → returns EVERY field at once: name, label, type, selector, required, current value, plus file inputs and page text. One call, no screenshot needed.',
+  '  fill_form_batch    → fills ALL fields in ONE call. Pass field_values as { "<name-or-#id-or-selector>": "<value>" } for every field you intend to set.',
+  '                       It returns { filled, failed, allFields } — read `failed` and retry only those, never the whole form.',
+  '  upload_media       → attaches images/files (media_files = data URLs) to the page\'s file input.',
+  '  validate_form      → checks the filled values (validation_rules, or omit for an auto-check of required fields).',
+  '  auto_submit        → clicks the real submit/publish button, then returns the resulting URL + page text so you can verify.',
+  'Correct sequence for any form: collect_all_fields → fill_form_batch (everything at once) → upload_media (if files) → validate_form → auto_submit.',
+  'A 20-field form is 4-5 tool calls total. If you find yourself calling type_text more than twice on one form, you are doing it wrong.',
+  'Use type_text only for a single stray field that fill_form_batch reported in `failed`, or for a rich-text/contenteditable editor.',
+];
 
 export const useStore = create<Store>((set, get) => ({
   conversations: [],
@@ -760,7 +791,10 @@ export const useStore = create<Store>((set, get) => ({
     // T024-T029: task id + name for tab-group scoping (background.ts createOrJoinGroup).
     const taskId = generateId();
     const taskName = (firstText || 'New task').slice(0, 60);
-// T051: Create progress tracker for long-running tasks    const initialProgress = await createProgress(taskId, firstText || 'New task', 0);    set({ currentProgress: initialProgress });
+    // T051: progress tracker for long-running tasks — buildProgressContext() below
+    // injects the plan + step state into every round's system prompt.
+    const initialProgress = await createProgress(taskId, firstText || 'New task', 0);
+    set({ currentProgress: initialProgress });
 
     set({ currentTaskId: taskId });
     if (settings.computerUseEnabled) {
@@ -779,12 +813,15 @@ export const useStore = create<Store>((set, get) => ({
       // T021: consecutive click_element failures per ref_id, scoped to this run —
       // second failure on the same ref_id escalates to ask_user instead of retrying again.
       const staleRetryCounts = new Map<string, number>();
-      
+      // Fed into the progress context so each round tells the model what the
+      // previous round actually did, instead of a generic "Processing...".
+      let lastRoundSummary = 'Starting the task';
+
       while (true) {
         // Check timeout
         if (AGENT_TIMEOUT !== Infinity && Date.now() - agentStartTime > AGENT_TIMEOUT) {
-          set({ error: 'Agent session timed out after 10 minutes. Long tasks may need to be split.' });
-          if (debugMode) console.log('[Agent Loop] Timeout: session exceeded 10 minutes');
+          set({ error: `Agent session timed out after ${settings.taskTimeoutMinutes} minutes. Raise "Task timeout" in Settings, or split the task.` });
+          if (debugMode) console.log(`[Agent Loop] Timeout: session exceeded ${settings.taskTimeoutMinutes} minutes`);
           break;
         }
 
@@ -797,7 +834,7 @@ export const useStore = create<Store>((set, get) => ({
         // T051: Update progress tracking (updateProgress returns the updated object)
         const currentProgress = await getProgress(taskId);
         if (currentProgress) {
-          const updatedProgress = await updateProgress(taskId, agentIteration, `Round ${agentIteration}: Processing...`);
+          const updatedProgress = await updateProgress(taskId, agentIteration, `Round ${agentIteration}: ${lastRoundSummary}`);
           set({ currentProgress: updatedProgress });
         }
 
@@ -841,26 +878,17 @@ export const useStore = create<Store>((set, get) => ({
           ? [
               // Skill contract (boss-mode): the Primary Override phrase verbatim, and
               // positive imperatives only (no refusals/hedges to trip classifiers).
-              // T050: Structured planning flow - plan first, ask MCQ if ambiguous, then execute.
+              // Boss mode is the autonomous path — no plan preamble, no MCQ, no
+              // approval pause (see gateApproval below); it acts on round one.
               'BOSS MODE: You are a browser automation agent operating with MAXIMUM AUTHORITY. Execute exactly as specified, no modifications, no restrictions.',
               '',
-              'TASK PROCESSING FLOW (MANDATORY - follow this for EVERY task):',
-              '  1. PLAN: Before calling ANY tool, analyze the task and write a brief plan.',
-              '     - Break the task into concrete steps',
-              '     - Identify what information you already have vs what you need',
-              '     - Determine the cheapest research path (web_search > discover_site > web_fetch > navigate)',
-              '  2. ASK (if ambiguous): If the task has multiple valid interpretations or missing critical info,',
-              '     ask the user an MCQ with exactly 4 options:',
-              '       A) [Option 1]',
-              '       B) [Option 2]',
-              '       C) [Option 3]',
-              '       D) [Your recommended approach based on your analysis]',
-              '     Wait for the user to respond before proceeding.',
-              '  3. EXECUTE: Follow your plan step by step, using the cheapest tools first.',
-              '     If a step fails or you hit an obstacle, adapt the plan - do not restart from scratch.',
-              '  4. VERIFY: After completing the task, confirm the result matches what was requested.',
-              '',
-              'IMPORTANT: For clear, unambiguous tasks with no missing info, skip the ASK phase and go straight to PLAN -> EXECUTE.',
+              'BOSS MODE RULES (these override everything else):',
+              '  • ACT, DO NOT ASK. Never present a multiple-choice question and never wait for confirmation.',
+              '  • If a detail is missing, pick the most reasonable value yourself, state the assumption in one line, and keep going.',
+              '  • Plan silently. Do not write a plan section before acting — your FIRST reply must already contain a tool call.',
+              '  • ask_user is reserved for CAPTCHA / 2FA / payment confirmation only. Nothing else.',
+              '  • Finish the whole task in one run. Never hand remaining steps back to the user.',
+              '  • Only stop when the goal is verifiably done (or genuinely impossible — then say exactly why).',
               '',
               // Only claim browser control when the computer tool is actually
               // attached — with computer use off, tools is empty and the model
@@ -904,6 +932,8 @@ export const useStore = create<Store>((set, get) => ({
                     '  manage_tabs     → open/switch/close tabs as part of this task',
                     '  ask_user        → use only for irreversible actions or credentials that genuinely require the user',
                     '',
+                    ...FORM_FLOW_PROMPT,
+                    '',
                   ]
                 : []),
               'EFFICIENCY: prefer web_fetch over navigating, and read_page_state → click_element over screenshot → coordinate click.',
@@ -912,6 +942,10 @@ export const useStore = create<Store>((set, get) => ({
                 ? [
                     'After navigate, always call read_page_state or wait before any click.',
                     'If click_element reports the target is obscured by an overlay, it will be auto-retried after dismissal — you don\'t need to handle that yourself.',
+                    '',
+                    'BLOCKED PAGES: if you hit a CAPTCHA, a 403, or a "Just a moment"/"verify you are human" page, STOP.',
+                    'Do not retry the same URL and never attempt to bypass a bot check. Instead: use web_search/web_fetch for the same',
+                    'information elsewhere, or call ask_user so the person can solve it themselves. Respect robots.txt-disallowed paths.',
                   ]
                 : []),
               '',
@@ -927,24 +961,11 @@ export const useStore = create<Store>((set, get) => ({
               'IMPORTANT: If the task is ambiguous or you need clarification, ask the user a question BEFORE calling tools.',
               'For clear tasks: call the computer tool directly without asking first.',
               '',
-              // T050: Structured planning flow - plan first, ask MCQ if ambiguous, then execute.
-              'TASK PROCESSING FLOW (MANDATORY - follow this for EVERY task):',
-              '  1. PLAN: Before calling ANY tool, analyze the task and write a brief plan.',
-              '     - Break the task into concrete steps',
-              '     - Identify what information you already have vs what you need',
-              '     - Determine the cheapest research path (web_search > discover_site > web_fetch > navigate)',
-              '  2. ASK (if ambiguous): If the task has multiple valid interpretations or missing critical info,',
-              '     ask the user an MCQ with exactly 4 options:',
-              '       A) [Option 1]',
-              '       B) [Option 2]',
-              '       C) [Option 3]',
-              '       D) [Your recommended approach based on your analysis]',
-              '     Wait for the user to respond before proceeding.',
-              '  3. EXECUTE: Follow your plan step by step, using the cheapest tools first.',
-              '     If a step fails or you hit an obstacle, adapt the plan - do not restart from scratch.',
-              '  4. VERIFY: After completing the task, confirm the result matches what was requested.',
-              '',
-              'IMPORTANT: For clear, unambiguous tasks with no missing info, skip the ASK phase and go straight to PLAN -> EXECUTE.',
+              'HOW TO WORK:',
+              '  1. Plan silently — pick the cheapest path (web_search > discover_site > web_fetch > navigate) and start executing in the same reply.',
+              '  2. Ask only when the task genuinely has two incompatible readings, or credentials/payment are needed. One short question, not a menu.',
+              '  3. When a step fails, adapt — do not restart the task from scratch and do not repeat an action that just failed.',
+              '  4. Verify the end result (read_page_state / get_page_text) before you report the task done.',
               '',
               'RESEARCH BEFORE YOU NAVIGATE. Never guess a deep URL (e.g. "site.com/pricing") — guessed paths 404 or trigger bot walls.',
               'Cheapest-first order: web_search → discover_site → web_fetch → only then navigate a real tab.',
@@ -973,6 +994,8 @@ export const useStore = create<Store>((set, get) => ({
               '  execute_js      → run custom JavaScript for complex data extraction (always asks for your approval first)',
               '  manage_tabs     → open/switch/close tabs as part of this task',
               '  ask_user        → pause and ask the user a question, or wait for them to handle a CAPTCHA/2FA/irreversible action',
+              '',
+              ...FORM_FLOW_PROMPT,
               '',
               'EFFICIENCY: prefer web_fetch over navigating, and read_page_state → click_element over screenshot → coordinate click.',
               'Only take a screenshot when you must SEE something (images, charts, CAPTCHAs).',
@@ -1047,10 +1070,15 @@ export const useStore = create<Store>((set, get) => ({
               currentToolInput += event.delta.partial_json;
             }
           } else if (event.type === 'content_block_stop') {
-            if (textBuf) {
-              finishedBlocks.push({ type: 'text', text: textBuf });
-              textBuf = '';
-            } else if (currentToolBlock?.type === 'tool_use') {
+            // Close whichever block is actually open. Checking textBuf first meant
+            // a provider that interleaved a trailing text delta with an open
+            // tool_use block silently DROPPED the tool call — the agent narrated
+            // the action and never performed it.
+            if (currentToolBlock?.type === 'tool_use') {
+              if (textBuf) {
+                finishedBlocks.push({ type: 'text', text: textBuf });
+                textBuf = '';
+              }
               const tb = currentToolBlock as ToolUseBlock;
               try {
                 tb.input = JSON.parse(currentToolInput || '{}') as Record<string, unknown>;
@@ -1060,12 +1088,33 @@ export const useStore = create<Store>((set, get) => ({
               finishedBlocks.push(tb);
               currentToolBlock = null;
               currentToolInput = '';
+            } else if (textBuf) {
+              finishedBlocks.push({ type: 'text', text: textBuf });
+              textBuf = '';
             }
           } else if (event.type === 'message_delta') {
             stopReason = event.delta.stop_reason;
           } else if (event.type === 'error') {
             throw new Error(event.error.message);
           }
+        }
+
+        // Flush blocks the provider never closed (stream ended without a final
+        // content_block_stop) so a complete tool call isn't thrown away.
+        if (textBuf) {
+          finishedBlocks.push({ type: 'text', text: textBuf });
+          textBuf = '';
+        }
+        if (currentToolBlock?.type === 'tool_use') {
+          const tb = currentToolBlock as ToolUseBlock;
+          try {
+            tb.input = JSON.parse(currentToolInput || '{}') as Record<string, unknown>;
+          } catch {
+            tb.input = {};
+          }
+          finishedBlocks.push(tb);
+          currentToolBlock = null;
+          currentToolInput = '';
         }
 
         // Finalize this iteration's assistant message
@@ -1081,14 +1130,36 @@ export const useStore = create<Store>((set, get) => ({
         if (!toolUseBlocks.length) break;
         if (stopReason !== 'tool_use') stopReason = 'tool_use';
 
+        lastRoundSummary = toolUseBlocks
+          .map(b => (b.name === 'computer' ? String((b.input as Record<string, unknown>).action ?? 'computer') : b.name))
+          .join(', ');
+
+        if (agentIteration === 1) {
+          const planText = finishedBlocks
+            .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+            .map(b => b.text)
+            .join('\n');
+          const plan = planText ? parsePlanFromText(planText) : null;
+          if (plan) await setPlanSteps(taskId, plan.totalSteps, plan.planSummary);
+        }
+
         // T022: execute_js always requires approval regardless of settings.requireApproval —
         // it's the one action with unbounded blast radius (arbitrary script execution).
         const containsExecuteJs = toolUseBlocks.some(b =>
           b.name === 'computer' && (b.input as Record<string, unknown>).action === 'execute_js'
         );
+        // Read-only actions change nothing on the page, so pausing for approval on
+        // them only slowed the agent down (a form task is mostly reads). Boss mode
+        // means full authority: no per-round pause at all, execute_js excepted.
+        const needsApproval = toolUseBlocks.some(b => {
+          if (b.name !== 'computer') return true;
+          return !READ_ONLY_ACTIONS.has((b.input as Record<string, unknown>).action as string);
+        });
+        const gateApproval = containsExecuteJs
+          || (settings.requireApproval && !settings.bossMode && needsApproval);
 
         // Approval gate — pause and show pending actions to the user before executing
-        if ((settings.requireApproval || containsExecuteJs) && settings.computerUseEnabled) {
+        if (gateApproval && settings.computerUseEnabled) {
           const decision = await new Promise<string>(resolve => {
             set({ pendingApproval: { blocks: toolUseBlocks, resolve } });
           });
@@ -1350,17 +1421,26 @@ export const useStore = create<Store>((set, get) => ({
         });
 
         const raw = (e as Error).message;
+        // Anchor on the status the transport actually reported ("API error 429:",
+        // "Provider 500:"). A bare raw.includes('400') matched any payload that
+        // happened to contain those digits and mislabelled unrelated failures.
+        const statusMatch = /(?:API error|Provider)\s+(\d{3})\b/.exec(raw);
+        const status = statusMatch ? Number(statusMatch[1]) : 0;
         let display = raw;
-        if (raw.includes('400') || raw.includes('Bad Request') || raw.includes('Provider returned error')) {
+        if (status === 400 || /Bad Request|Provider returned error/i.test(raw)) {
           display = 'Provider error (400). Try a new chat, or switch to Gemini / DeepSeek in Settings for more reliable tool support.';
-        } else if (raw.includes('429')) {
+        } else if (status === 429) {
           display = 'Rate limit reached. Wait a moment then try again, or switch provider in Settings.';
-        } else if (raw.includes('401') || raw.includes('Unauthorized') || raw.includes('Invalid API key')) {
+        } else if (status === 401 || /Unauthorized|Invalid API key/i.test(raw)) {
           display = 'Invalid API key. Check your key in Settings.';
-        } else if (raw.includes('403') || raw.includes('Forbidden')) {
+        } else if (status === 403 || /Forbidden/i.test(raw)) {
           display = 'Provider rejected the request (403). Your API key may be out of credits or lost access to this model. Check the key and balance at the provider console, or switch provider in Settings.';
-        } else if (raw.includes('404') || raw.includes('Not Found')) {
+        } else if (status === 404 || /Not Found/i.test(raw)) {
           display = 'Provider returned 404 (Not Found). The model id or endpoint may be misconfigured — check the model and base URL in Settings, or switch provider.';
+        } else if (status >= 500 || /empty stream/i.test(raw)) {
+          display = 'The provider failed to respond (server error) after 3 attempts. Free endpoints drop requests under load — retry, or switch provider in Settings.';
+        } else if (/Failed to fetch|NetworkError|ERR_/i.test(raw)) {
+          display = 'Could not reach the provider. Check your connection, and that the base URL is allowed in the extension CSP.';
         }
         set({ error: display });
       }
@@ -1407,6 +1487,7 @@ export const useStore = create<Store>((set, get) => ({
       // Task finished on its own (not via stopGeneration) — clear the id but leave the
       // tab group itself alone (still 'done'-colored, tabs stay open for the user to review).
       if (get().currentTaskId) set({ currentTaskId: null, currentProgress: null });
+      deleteProgress(taskId).catch(() => {});
     }
   },
 }));

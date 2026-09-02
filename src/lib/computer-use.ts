@@ -100,6 +100,9 @@ export const COMPUTER_TOOL = {
     '- To locate an element by description instead of reading the whole page: use action="find" with a query.',
     '- To see all open tabs: use action="tabs_context".',
     '- To pause for a CAPTCHA, 2FA, or an irreversible action: use action="ask_user".',
+    '- FORMS: never type field-by-field. Use action="collect_all_fields" (get every field in one call), then action="fill_form_batch"',
+    '  with field_values covering ALL fields at once, then action="upload_media" for files, action="validate_form", action="auto_submit".',
+    '  A 20-field form should cost 4-5 tool calls, not 20.',
     '- If you hit a CAPTCHA, 403 or "Just a moment" page: STOP navigating. Use web_search/web_fetch instead, or ask_user. Never try to bypass a bot check.',
     '- A glowing border and cursor appear on the page while you are in control.',
     'Preferred flow: web_search/discover_site → web_fetch (read) → navigate only if interaction is needed → read_page_state → click_element/type_text → read_page_state to verify.',
@@ -209,7 +212,7 @@ export const COMPUTER_TOOL = {
       },
       field_values: {
         type: 'object',
-        description: 'Map of field selector/name to value (action="fill_form_batch"). Values are typed into matching form inputs in one pass.',
+        description: 'Map of field key to value (action="fill_form_batch"). Fill EVERY field in one call. A key may be an id ("#title"), a name ("ad_title"), a CSS selector, or the visible label/placeholder text — matching falls back through all of those. Returns { filled, failed }; retry only the keys listed in `failed`.',
       },
       media_files: {
         type: 'array',

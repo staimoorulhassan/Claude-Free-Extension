@@ -1,112 +1,231 @@
 <div align="center">
 
-# 🤖 Claude Free Extension — Free AI Browser Assistant + Boss Mode & Computer Use (v3.9.1)
+# 🤖 Claude Free Extension — Free AI Browser Assistant + Boss Mode & Computer Use (v3.9.6)
 
-> **The best free Claude alternative for Chrome** — ChatGPT-like AI side panel with **any free LLM** (Gemini, DeepSeek, Groq, OpenRouter, Ollama). **Boss Mode**, **MCP server**, **browser automation**, black/red theme, 5 status lights, voice input & local models. No subscription. 100% open-source.
+> **The best free Claude alternative for Chrome.** A ChatGPT-style AI side panel powered by **any free LLM** — Gemini, DeepSeek, Groq, OpenRouter, Ollama, Pollinations — with **Boss Mode**, **full browser computer use**, **batch form automation**, and an **MCP server** that lets your IDE drive your real Chrome. No subscription. No credit card. 100% open-source.
 
-[![Version 3.9.1](https://img.shields.io/badge/version-3.9.1-ef4444.svg?style=for-the-badge)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[![Version 3.9.6](https://img.shields.io/badge/version-3.9.6-ef4444.svg?style=for-the-badge)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 [![Chrome Extension](https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/mv3/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.5-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Tests 204 passing](https://img.shields.io/badge/tests-204%20passing-16a34a.svg)](#-development--testing)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Free AI](https://img.shields.io/badge/AI-Free%20Providers-16a34a.svg)](#-supported-providers-16-free-llms)
 [![MCP](https://img.shields.io/badge/MCP-Server-purple.svg)](#-mcp-server)
-[![Boss Mode](https://img.shields.io/badge/Boss%20Mode-Active-red.svg)](#-whats-new-in-v390)
+[![Boss Mode](https://img.shields.io/badge/Boss%20Mode-Autonomous-red.svg)](#-boss-mode)
 
 **Free AI in your browser. Boss Mode on. Zero API cost to start.**
 
-[🚀 Install in 60s](#-install-in-60-seconds) · [🔥 What's New v3.9](#-whats-new-in-v390) · [🎯 16 Free Providers](#-supported-providers-16-free-llms) · [🖥️ Computer Use](#️-browser-computer-use--automation) · [🔌 MCP Server](#-mcp-server) · [📸 Screenshots](#-screenshots) · [📦 Releases](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[🚀 Install in 60s](#-install-in-60-seconds) · [🔥 What's New in v3.9.6](#-whats-new-in-v396--reliability-release) · [🎯 Free Providers](#-supported-providers-16-free-llms) · [🖥️ Computer Use](#️-browser-computer-use) · [⚡ Batch Forms](#-batch-form-automation) · [🔴 Boss Mode](#-boss-mode) · [🔌 MCP Server](#-mcp-server) · [🛠️ Troubleshooting](#️-troubleshooting) · [📦 Releases](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 
-<img src="docs/screenshots/demo-banner.svg" width="900" alt="Claude Free Extension v3.9 - Free AI browser assistant with Boss Mode, MCP, computer use"/>
+<img src="docs/screenshots/demo-banner.svg" width="900" alt="Claude Free Extension v3.9.6 - free AI browser assistant with Boss Mode, MCP server and computer use"/>
 
-**Keywords:** `chrome extension` `free ai assistant` `claude alternative` `free chatgpt` `gemini free` `groq free` `openrouter free` `browser automation` `computer use` `mcp server` `ollama` `side panel` `ai agent`
+**Keywords:** `chrome extension` `free ai assistant` `claude alternative` `free chatgpt` `gemini free` `groq free` `openrouter free` `browser automation` `computer use` `form autofill` `mcp server` `ollama` `side panel` `ai agent`
 
 </div>
 
 ---
 
-## 🔥 What's New in v3.9.1
+## 🔥 What's New in v3.9.6 — Reliability Release
 
-| Feature | Details |
-|---|---|
-| 🔴 **Boss Mode Theme** | Black → red gradient (`#000 → #8b0000`) active when Boss Mode is ON. Red glow header, backdrop blur. |
-| 🔌 **MCP Connection Switch** | Settings toggle for MCP server. When **connected**, hidden **Copy MCP Code** button turns **green (#16a34a)** — one-click copy of `mcpServers` JSON for Claude Desktop / Cursor / VS Code. |
-| 💡 **5 Status Lights** | Live LED row: **Boss** (red) · **LLM** (green) · **MCP** (green) · **Fast** (amber) · **Rec** (blue). Glow when ON, dim when OFF. |
-| ⚡ **Fast Switch** | Low-temp, pruned-history, minimal-tokens mode for speed & cost saving. |
-| 🎨 **SEO README** | Fully rewritten with keywords, badges, and attractive visuals for GitHub discovery. |
+v3.9.6 fixes the four things that made the agent feel broken: repeated **`API request failed`** errors, an agent that appeared to **forget everything**, a **Boss Mode that asked instead of acting**, and **form filling that crawled** field-by-field.
+
+### At a glance
+
+| Area | What was broken | What changed |
+|---|---|---|
+| 🔑 **Key-free providers** | An empty `Authorization: Bearer ` header was sent to Pollinations / Ollama / LM Studio → instant `401`/`403`. Pollinations is the *default* provider, so a fresh install failed on its first message. | The header is omitted entirely when there is no API key. |
+| 🎯 **Model resolution** | Any model id missing from a provider's `modelMap` was silently replaced by `defaultModel`, so a different model than you picked was requested → `404`/`400`, and the Anthropic-passthrough gate misfired. | Substitution now happens **only** for an explicit alias in `modelMap`; unmapped ids pass through untouched. |
+| 🔁 **Retry classifier** | The Anthropic passthrough never checked `resp.ok`, so proxy failures arrived as raw HTML and defeated the retry classifier. | Proxy errors are normalized to `Provider <status>: …` — the same shape the OpenAI path returns. |
+| 📭 **Empty streams** | A `200` with an empty body produced a blank reply instead of a retry. | Empty streams now throw and are retried with exponential backoff. |
+| ⚠️ **Error messages** | Mapping used bare substring matches like `raw.includes('400')`, mislabelling unrelated payloads. | Messages are anchored on the real HTTP status parsed from the response. |
+| 🧠 **Cross-session memory** | `chrome.storage.local.get([])` resolves to `{}` — an empty key list fetches nothing, so `getAllMemories()` **never recalled anything**. The whole memory feature was inert. | Reads with `null`, which returns every key. |
+| 📋 **Progress tracker** | `createProgress()` was commented out *and* `getProgress()` had the same `get([])` bug, so plan/step state never reached the prompt. | Tracker revived, plus a new `setPlanSteps()` that records the parsed plan on round one. |
+| ✂️ **Dropped tool calls** | In `content_block_stop`, text was checked before the tool block — an interleaved trailing text delta silently **discarded the `tool_use` block**, so the agent narrated actions it never performed. | Block order fixed, plus a post-stream flush for text and unclosed tool blocks. |
+| 🔴 **Boss Mode** | It mandated a written plan and a 4-option multiple-choice question *before* any tool call — and still hit the per-round approval pause, so "maximum authority" changed nothing. | Act-don't-ask rules, a tool call in the very first reply, and no approval pauses. |
+| ⚡ **Form speed** | The batch actions existed in the tool enum but were documented **nowhere**, so the model looped `type_text` once per field, with an approval pause every round. | The batch pipeline is now in both system prompts *and* the tool schema. |
+| 🚀 **`auto_submit`** | `button:has-text(…)` is a Playwright pseudo-class, not CSS — `querySelector` threw `SyntaxError` on **every** call. | Real CSS selectors plus a label regex with visibility and `disabled` checks. |
+| 🧩 **`fill_form_batch`** | A bare key like `"title"` matched `<title>` in `<head>` and reported false success; one invalid selector aborted the entire batch; React/Vue controlled inputs silently reverted. | Control-type gate, per-selector `try/catch`, label/placeholder/aria-label fallback, and the **native prototype value setter**. |
+
+### Why the React fix matters
+
+React and Vue keep their own copy of an input's value. Assigning `el.value = "…"` bypasses the framework's setter, so it re-renders the **old** value and the site submits an empty field — while the automation reports success. v3.9.6 writes through the native prototype descriptor instead:
+
+```ts
+const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+setter.call(el, value);
+el.dispatchEvent(new Event('input',  { bubbles: true }));
+el.dispatchEvent(new Event('change', { bubbles: true }));
+```
+
+### Approval gate is now read-aware
+
+Reads never interrupt you. These actions run without asking, in every mode:
+
+`screenshot` · `read_page` · `read_page_state` · `get_page_text` · `find` · `tabs_context` · `web_search` · `web_fetch` · `discover_site` · `sitemap_urls` · `wait` · `scroll` · `collect_all_fields` · `validate_form`
+
+Everything that changes the page still asks — unless Boss Mode is on. `execute_js` is **always** gated, in every mode, including Boss Mode.
 
 <img src="docs/screenshots/boss-mode.svg" width="900" alt="Boss Mode black red gradient theme"/>
-<img src="docs/screenshots/status-lights.svg" width="900" alt="5 status lights Boss LLM MCP Fast Recommended + Copy MCP Code"/>
 
 ---
 
-## ✨ Why Claude Free? — Free ChatGPT / Claude Alternative
+## ✨ Why Claude Free?
 
-Claude Free Extension is a **free AI browser assistant** — the **best free alternative to Claude Pro & ChatGPT Plus**. Instead of paying $20/mo, use **free LLMs** directly in Chrome:
+A **free AI browser assistant** and the best free alternative to Claude Pro & ChatGPT Plus. Instead of paying $20/mo, run **free LLMs** directly in Chrome:
 
-- ✅ **No subscription** — Pollinations.ai works with **no API key, no signup**
+- ✅ **No subscription** — Pollinations.ai works with no API key and no signup
 - ✅ **Any provider** — Gemini (free quota), Groq (fastest free), DeepSeek (cheap), Ollama (100% local & private)
-- ✅ **Browser automation** — AI sees your screen, clicks, types, scrolls, fills forms
-- ✅ **Boss Mode** — maximum-authority system prompt, red theme, autonomous execution
-- ✅ **MCP server** — your IDE (Claude Desktop, Cursor, Windsurf, VS Code) drives your real Chrome
-- ✅ **Privacy-first** — API keys encrypted locally, never synced, open-source
+- ✅ **Browser automation** — the AI sees your screen, clicks, types, scrolls, and fills forms
+- ✅ **Boss Mode** — maximum-authority autonomous execution with a red theme
+- ✅ **Batch forms** — a 20-field form costs 4–5 tool calls, not 20
+- ✅ **MCP server** — Claude Desktop, Cursor, Windsurf or VS Code drives your real Chrome
+- ✅ **Privacy-first** — API keys stored locally per provider, never synced, fully open-source
 
-> **SEO:** If you searched *free Claude AI*, *free ChatGPT Chrome extension*, *Gemini browser assistant*, *Groq Chrome extension*, *Ollama browser*, *free AI side panel* — you're in the right place.
+> Searched for *free Claude AI*, *free ChatGPT Chrome extension*, *Gemini browser assistant*, *Groq Chrome extension*, *Ollama browser agent*, or *free AI side panel*? You're in the right place.
 
 ---
 
 ## 🚀 Install in 60 seconds
 
-> **No build needed — `dist/` is pre-built.**
+> **No build needed — `dist/` ships pre-built.**
 
-1. **Download** `claude-free-extension-v3.9.1.zip` from [Latest Release](https://github.com/staimoorulhassan/Claude-Free-Extension/releases/latest) → unzip
-2. Chrome → `chrome://extensions` → enable **Developer Mode** (top-right)
+1. **Download** `claude-free-extension-v3.9.6.zip` from the [latest release](https://github.com/staimoorulhassan/Claude-Free-Extension/releases/latest) → unzip
+2. Chrome → `chrome://extensions` → enable **Developer mode** (top-right)
 3. **Load unpacked** → select the unzipped folder
-4. Pin 📌 "Claude Free" → press `Ctrl+E` (`Cmd+E` Mac) on any page
+4. Pin 📌 "Claude Free" → press `Ctrl+E` (`Cmd+E` on Mac) on any page
 
-**Zero API key needed** — Pollinations.ai is the default and works instantly.
+**No API key required** — Pollinations.ai is the default and works instantly.
 
 ### Build from source
 
 ```bash
 git clone https://github.com/staimoorulhassan/Claude-Free-Extension.git
 cd Claude-Free-Extension
-npm install && npm run build
-# load dist/ as above
+npm install
+npm run build          # → dist/
+# chrome://extensions → Developer mode → Load unpacked → select dist/
 ```
 
+**Upgrading from an older version:** `chrome://extensions` → click the reload ↻ icon → reopen the side panel. The version should read **3.9.6** — that is how you confirm the new build actually loaded.
+
 ---
 
-## 🎯 Supported Providers — 16 Free LLMs
+## 🎯 Supported Providers (16 Free LLMs)
 
-| Provider | Free | Vision | Tools | Link |
+| Provider | Free tier | Vision | Tools | Where to get a key |
 |---|---|---|---|---|
-| **Pollinations.ai** | ✅ No key | ✅ | ✅ | **Default — zero setup** |
+| **Pollinations.ai** | ✅ No key at all | ✅ | ✅ | **Default — zero setup** |
 | **Google Gemini** | ✅ Free quota | ✅ | ✅ | [aistudio.google.com](https://aistudio.google.com) |
-| **Groq** | ✅ Fast & free | ❌ | ✅ | [console.groq.com](https://console.groq.com) |
-| **DeepSeek** | ✅ Cheap | ❌ | ✅ | [platform.deepseek.com](https://platform.deepseek.com) |
-| **Alibaba Qwen** | ✅ Free | ✅ | ✅ | dashscope |
+| **Groq** | ✅ Fastest free | ❌ | ✅ | [console.groq.com](https://console.groq.com) |
+| **DeepSeek** | 💰 Very cheap | ❌ | ✅ | [platform.deepseek.com](https://platform.deepseek.com) |
+| **Alibaba Qwen** | ✅ Free quota | ✅ | ✅ | DashScope International |
 | **OpenRouter** | ✅ Free models | ✅ | ✅ | [openrouter.ai](https://openrouter.ai) |
-| **Ollama** | ✅ Local | ✅ | ✅ | No key — private |
-| **LM Studio** | ✅ Local | ❌ | ✅ | No key — private |
-| **Fireworks / Mistral / Kimi / Novarouter** | ✅ | ✅ | ✅ | See Settings |
+| **AgentRouter** | ✅ Free (GitHub signup) | ✅ | ✅ | In-panel "Create free account" button |
+| **Tabi Router** | ✅ Wallet credits | ✅ | ✅ | In-panel "Open Tabi wallet" button |
+| **Novarouter** | ✅ Free models | ✅ | ✅ | See Settings |
+| **Ollama** | ✅ 100% local | ✅ | ✅ | No key — fully private |
+| **LM Studio** | ✅ 100% local | ❌ | ✅ | No key — fully private |
+| **OpenAI · Mistral · Fireworks · MiniMax · GLM (Zhipu)** | 💰 Paid | ✅ | ✅ | See Settings |
 
-Keys stored per-provider, encrypted locally. Context window per-provider drives auto-compression.
+- Keys are stored **per provider** in a local vault — switching providers restores the saved key automatically (a `✓` marks providers that already have one).
+- The model dropdown is fetched **live** from the provider; hit ↻ to refresh, or `type custom` to enter any model id by hand.
+- Providers exposing a real Anthropic `/v1/messages` endpoint (AgentRouter, Tabi) are used as a **native passthrough**; everything else goes through the OpenAI translation adapter.
+- Providers without native function calling get a **Tier-2 XML `<tool_call>` polyfill**, so computer use works even there.
+- Adding a provider? Its origin must also be added to `content_security_policy.extension_pages` → `connect-src` in `manifest.json`.
 
 ---
 
-## 🖥️ Browser Computer Use — Automation
+## 🖥️ Browser Computer Use
 
-- 👁️ Screenshot + accessibility tree + console errors
-- 🖱️ Click / type / scroll / key via Chrome DevTools Protocol
-- 🔵 Blue glow + phantom cursor when agent runs
-- ✅ Pre-action approval gate (always for `execute_js`)
-- 🥷 Steel stealth browser + CAPTCHA solving (stub — see research.md §10)
-- 📹 Action recording & replay
-- 🗂️ Tab groups — "Claude Free" group isolation + `🤖 Agent: <task>` fallback
-- 💾 Crash-resilient journal (`chrome.storage.local`)
-- 🔢 Configurable max tool rounds (default 25)
+**30 actions** on the real Chrome tab you are looking at — no separate headless browser.
 
-Tools: `navigate`, `read_page_state`, `click_element`, `type_text`, `scroll`, `execute_js`, `manage_tabs`, `ask_user`, `web_search`, `web_fetch`, `discover_site`…
+| Group | Actions |
+|---|---|
+| 👁️ **See** | `screenshot` · `read_page` · `read_page_state` · `get_page_text` · `find` · `tabs_context` |
+| 🖱️ **Act** | `left_click` · `right_click` · `double_click` · `middle_click` · `click_element` · `type` · `type_text` · `key` · `scroll` · `left_click_drag` · `wait` |
+| 🌐 **Navigate & research** | `navigate` · `web_search` · `web_fetch` · `discover_site` · `sitemap_urls` · `manage_tabs` |
+| ⚡ **Batch forms** | `collect_all_fields` · `fill_form_batch` · `upload_media` · `validate_form` · `auto_submit` |
+| 🧑‍💻 **Escape hatches** | `execute_js` (always approval-gated) · `ask_user` |
+
+Also included:
+
+- 🔵 Blue glow border + phantom cursor while the agent is working (red in Boss Mode)
+- ✅ Approval gate for page-changing actions — reads never pause, `execute_js` always does
+- 🗂️ Tab-group isolation — the extension can be confined to its own "Claude Free" group
+- 💾 Crash-resilient journal in `chrome.storage.local` + offscreen keepalive for long runs
+- 🧠 Cross-session memory of site structures and learned context (**working again in v3.9.6**)
+- 📋 Task progress tracker injected into every round's prompt (**working again in v3.9.6**)
+- 🔢 Configurable max tool rounds (1–500) and task timeout (0 = unlimited)
+- 🥷 Optional Steel stealth browser + CAPTCHA solving
+- 🎙️ Voice input via the Web Speech API, with a configurable BCP-47 language (`en-US`, `ur-PK`, `ar-SA`…)
+
+Coordinates are CSS pixels on the active tab. Input is delivered through the Chrome DevTools Protocol where trusted events are required, and through `chrome.scripting` otherwise.
+
+---
+
+## ⚡ Batch Form Automation
+
+The pipeline that makes v3.9.6 fast. **Never type field-by-field.**
+
+```
+collect_all_fields → fill_form_batch → upload_media → validate_form → auto_submit
+```
+
+| Action | What it does |
+|---|---|
+| `collect_all_fields` | Returns **every** field at once — name, id, type, label, placeholder, required flag, select options. One read, no guessing. |
+| `fill_form_batch` | Fills **all** fields in a single call. `field_values` is `{ "<name \| #id \| selector \| label>": "<value>" }`. Returns `{ filled, failed, allFields }` — retry only what's in `failed`. |
+| `upload_media` | Attaches images/files to the real `<input type="file">` via a synthetic `DataTransfer` (`media_files` are data URLs). |
+| `validate_form` | Re-reads the form and confirms the values actually landed before submitting. |
+| `auto_submit` | Finds and clicks the genuine submit/publish button, then returns the resulting URL + page text as proof. |
+
+**A 20-field form costs 4–5 tool calls, not 20.** If the agent calls `type_text` more than twice on one form, something is wrong — `type_text` is reserved for a single stray field reported in `failed`, or for a rich-text/`contenteditable` editor.
+
+Field matching is forgiving: exact `name`, then `#id`, then a raw CSS selector, then a fuzzy match on the visible `<label>`, `placeholder` or `aria-label`. Only real controls — `input`, `textarea`, `select`, `contenteditable` — can match, so a key like `"title"` can no longer bind to `<title>` in `<head>`.
+
+---
+
+## 🔴 Boss Mode
+
+Boss Mode is the **autonomous** path. Turn it on for long, multi-step jobs — bulk ad uploads, repetitive form work, anything you don't want to babysit.
+
+| | Normal mode | 🔴 Boss Mode |
+|---|---|---|
+| Clarifying questions | Asks when genuinely ambiguous | Never — picks a sensible value and states the assumption in one line |
+| Plan preamble | Short plan, then acts | Plans silently; the **first reply already contains a tool call** |
+| Approval pauses | Every page-changing action (if enabled) | None |
+| `execute_js` | Always gated | **Still always gated** |
+| `ask_user` | Free to use | CAPTCHA / 2FA / payment confirmation only |
+| Stops when | A step needs your input | The goal is verifiably done, or provably impossible |
+| Theme | Standard | Black → red gradient (`#000 → #8b0000`), red glow header |
+
+Before v3.9.6, Boss Mode still hit the per-round approval pause and demanded a multiple-choice question before acting — so it was slower than normal mode. That is gone.
+
+<img src="docs/screenshots/status-lights.svg" width="900" alt="5 status lights: Boss, LLM, MCP, Fast, Rec, plus Copy MCP Code button"/>
+
+---
+
+## ⚙️ Settings Reference
+
+| Setting | Range / default | Notes |
+|---|---|---|
+| **Provider · API key · Base URL** | `pollinations` | Per-provider key vault; base URL override is optional |
+| **Extra headers (JSON)** | — | e.g. `{"Comet-Workspace":"my-workspace"}` |
+| **Model** | live-fetched | ↻ to refresh, or type a custom id |
+| **System prompt** | empty | Prepended to every conversation |
+| **Max tokens** | 256 – 32000 | Per reply |
+| **Max tool rounds** | 1 – 500 | One round = one model turn + its tool calls |
+| **Task timeout** | 0 – 120 min, `0` = unlimited | Raise it for long projects; the timeout message now names the configured value |
+| **Computer use** | on | Master switch for browser control |
+| **Ask for approval** | on | Reads never ask; Boss Mode skips this entirely |
+| **Boss mode** | off | Full authority — see above |
+| **Cross-session memory** | on | Remembers site structures between sessions |
+| **Group confinement** | on | Confines the extension to its own "Claude Free" tab group |
+| **Fast mode** | off | Low temperature, pruned history, minimal tokens |
+| **MCP connection** | off | Reveals a green **Copy MCP Code** button when connected |
+| **Steel stealth browser** | off | Optional API key + auto-solve CAPTCHAs |
+| **Voice input language** | `en-US` | Any BCP-47 code |
+| **Theme** | auto | Auto / light / dark |
 
 ---
 
@@ -116,12 +235,9 @@ Tools: `navigate`, `read_page_state`, `click_element`, `type_text`, `scroll`, `e
 
 | Chat Panel | Provider Settings |
 |---|---|
-| <img src="docs/screenshots/screenshot-1-chat.svg" width="440" alt="AI chat streaming markdown"/> | <img src="docs/screenshots/screenshot-2-settings.svg" width="440" alt="Provider vault settings"/> |
+| <img src="docs/screenshots/screenshot-1-chat.svg" width="440" alt="AI chat with streaming markdown"/> | <img src="docs/screenshots/screenshot-2-settings.svg" width="440" alt="Provider vault settings"/> |
 
-<img src="docs/screenshots/screenshot-3-computer-use.svg" width="900" alt="Browser computer use blue glow approval"/>
-
-<img src="docs/screenshots/boss-mode.svg" width="900" alt="Boss Mode black red gradient"/>
-<img src="docs/screenshots/status-lights.svg" width="900" alt="Status lights MCP Fast"/>
+<img src="docs/screenshots/screenshot-3-computer-use.svg" width="900" alt="Browser computer use with blue glow and approval card"/>
 
 </div>
 
@@ -130,26 +246,125 @@ Tools: `navigate`, `read_page_state`, `click_element`, `type_text`, `scroll`, `e
 ## 🏗️ Architecture
 
 ```
-src/background.ts        # Service worker — routing, providers, orchestration
-src/content.ts + visual-indicator.ts + accessibility-tree.js
-src/sidepanel/           # React UI — Chat, Header (5 lights), Settings (MCP/Fast)
-src/lib/                 # Anthropic ↔ OpenAI adapter (16 providers)
-bridge/server.mjs        # Relay: HTTP (IDE) ⇄ WebSocket (extension) :8472
-mcp-server/              # MCP tools: project, system, todo, browser_*
+src/
+├── background.ts              # MV3 service worker — CDP, scripting, tab lifecycle, 30 actions
+├── content.ts                 # lightweight page bridge
+├── visual-indicator.ts        # glow border + phantom cursor
+├── mcpBridge.ts               # WebSocket client for the IDE bridge
+├── offscreen.ts               # keepalive document for long runs
+├── lib/
+│   ├── openai-compat.ts       # Anthropic ⇄ OpenAI adapter + 16-provider preset table
+│   ├── toolCallPolyfill.ts    # Tier-2 XML <tool_call> for providers without function calling
+│   ├── computer-use.ts        # computer tool schema + dispatch
+│   ├── tools.ts               # tool registry
+│   ├── memory.ts              # cross-session memory
+│   ├── progress.ts            # task/plan/step tracker
+│   ├── journal.ts             # crash-resilient checkpoints
+│   ├── tokenOptimizer.ts      # sliding window, screenshot budget, deterministic recap
+│   ├── models.ts              # live model-list fetch
+│   ├── webResearch.ts         # web_search / web_fetch / discover_site / sitemap_urls
+│   ├── tabGroups.ts           # "Claude Free" group isolation
+│   ├── recordings.ts          # action recording & replay
+│   └── steel-*.ts             # Steel stealth browser client
+├── sidepanel/                 # React UI — store.ts holds the agent loop
+└── options/                   # full-page settings
+bridge/server.mjs              # relay: HTTP (IDE) ⇄ WebSocket (extension) on :8472
+mcp-server/                    # MCP tools: project, system, todo, browser_*
 ```
+
+### Request flow
+
+```
+MessageInput → store.sendMessage()
+   → createOpenAICompatibleFetch(providerConfig)
+   → Anthropic-format POST /v1/messages
+        ├── native passthrough  → provider's real /v1/messages   (AgentRouter, Tabi)
+        └── translated          → provider's /chat/completions    (everything else)
+   → SSE re-encoded back to Anthropic events
+   → Zustand state → React re-render
+```
+
+### Agent loop (`src/sidepanel/store.ts`)
+
+1. Stream a round, with retry + exponential backoff (fail-fast on `4xx`, never retry after partial delivery)
+2. Parse SSE and accumulate text and `tool_use` blocks incrementally
+3. Flush any unclosed block after the stream ends — **this is what fixed the dropped tool calls**
+4. If `stop_reason !== 'tool_use'` → done
+5. Gate approval (skipped for reads and in Boss Mode; never skipped for `execute_js`)
+6. Execute the tool calls, append results as a `user` message, record progress, loop
 
 ---
 
 ## 🔌 MCP Server
 
+Let Claude Desktop, Cursor, Windsurf or VS Code drive your real Chrome.
+
 ```bash
 cd mcp-server && npm install && npm run build
 ```
-Add config from `mcp-server/config/` to Claude Desktop / Cursor / VS Code. Tools: `list-project-tree`, `read-file`, `search-files`, `run-command`, `browser-execute` (25 actions), `browser-diagnostics`, `browser-test` … See `mcp-server/README.md` & `SETUP-IDE-BROWSER.md`.
+
+Copy a config from `mcp-server/config/` into your IDE, or flip **MCP Connection** on in Settings and use the green **Copy MCP Code** button.
 
 ```
-IDE ──stdio──▶ mcp-server ──HTTP──▶ bridge:8472 ◀──WS── extension
+IDE ──stdio──▶ mcp-server ──HTTP──▶ bridge:8472 ◀──WS── extension ──CDP──▶ Chrome tab
 ```
+
+Tools: `list-project-tree` · `read-file` · `search-files` · `run-command` · `get-package-info` · `system-info` · `todo-*` · `browser-execute` (all 30 actions) · `browser-diagnostics` · `browser-test` · `browser-status` · `browser-config`. See `mcp-server/README.md` and `SETUP-IDE-BROWSER.md`.
+
+---
+
+## 🧪 Development & Testing
+
+```bash
+npm run dev          # build + watch → reload dist/ in chrome://extensions after each change
+npm run build        # production build → dist/
+npm run type-check   # tsc --noEmit
+npm test             # 152 vitest + 52 spec tests = 204 passing
+```
+
+Conversations persist in `chrome.storage.local` (unlimited storage); settings in `chrome.storage.sync` (~100 KB cap). Note that `chrome.storage.local.get([])` resolves to `{}` while `get(null)` returns every key — that single difference silently disabled two whole features before v3.9.6.
+
+---
+
+## 🛠️ Troubleshooting
+
+<details>
+<summary><b>"API request failed" on every message</b></summary>
+
+1. Confirm the version reads **3.9.6** in `chrome://extensions` — most of these failures were fixed in this release.
+2. Free endpoints throttle hard. A `5xx` after 3 attempts means the provider dropped the request — retry, or switch provider.
+3. A `401`/`403` means the key is wrong or missing. A `404`/`400` usually means the **model id** does not exist on that provider — press ↻ next to Model and pick from the fetched list.
+4. Using a custom base URL? Its origin must be in `connect-src` inside `manifest.json`, otherwise Chrome's CSP blocks the request before it leaves the browser.
+
+</details>
+
+<details>
+<summary><b>The agent describes an action it never performed</b></summary>
+
+That was the dropped-tool-call bug: an interleaved text delta discarded the `tool_use` block. Fixed in 3.9.6 — reload the extension.
+
+</details>
+
+<details>
+<summary><b>Form filling is slow</b></summary>
+
+Turn **Boss Mode** on. Batch actions plus no approval pauses is the fast path. If you can see `type_text` firing once per field, the extension is stale — reload it.
+
+</details>
+
+<details>
+<summary><b>Changes don't take effect</b></summary>
+
+`chrome://extensions` → reload ↻ → **close and reopen the side panel**. The panel keeps its own JS context and will happily keep running the old bundle.
+
+</details>
+
+<details>
+<summary><b>MCP won't connect</b></summary>
+
+Start `bridge/server.mjs`, verify port `8472` is free, enable **MCP Connection** in Settings, and check `ws://127.0.0.1:8472` is present in the manifest CSP.
+
+</details>
 
 ---
 
@@ -157,31 +372,45 @@ IDE ──stdio──▶ mcp-server ──HTTP──▶ bridge:8472 ◀──WS�
 
 | Version | Highlights |
 |---|---|
-| **v3.9.1** | Boss Mode black/red gradient · MCP switch + green Copy MCP Code · 5 status lights · Fast switch · SEO README & new screenshots |
-| **v3.8.0** | IDE ⇄ browser bridge + MCP server (10 tools) |
-| **v3.7.0** | ~40% faster loop, storage & mic fixes |
+| **v3.9.6** | **Reliability release** — key-free `Authorization` fix, honest model resolution, passthrough error normalization, empty-stream retry, status-anchored error messages, cross-session memory & progress tracker revived, dropped-tool-call fix, Boss Mode acts instead of asking, read-aware approval gate, batch form pipeline documented, `auto_submit` and `fill_form_batch` hardened (native value setter for React/Vue). Also ships two previously untagged fixes: blank screenshot after scroll (`captureVisibleTab` primary, CDP no-clip fallback) and the invalid microphone permission / widened CSP `connect-src` |
+| **v3.9.5** | Batch ad upload — `collect_all_fields`, `fill_form_batch`, `upload_media`, `validate_form`, `auto_submit`; screenshot-free page verification |
+| **v3.9.4** | Extension + MCP server bundled in one release |
+| **v3.9.3** | Tab group persisted across service-worker restarts; a fresh group per browser session |
+| **v3.9.2** | AgentRouter dual-surface routing, `maxOutput` clamp, model-availability filter; MCP toggle wired to the bridge; Copy MCP Code path fix |
+| **v3.9.1** | Boss Mode black/red gradient · MCP switch + green Copy MCP Code · 5 status lights · Fast switch |
+| **v3.8.0** | IDE ⇄ browser bridge + MCP server |
+| **v3.7.0** | ~40% faster agent loop, storage & mic fixes |
 | **v3.6.0** | Voice input (Web Speech API) |
 | **v3.5.x** | Group confinement + tab isolation |
-| **v3.4.x** | Planning flow, MCQ, memory, timeout |
-| **v3.3.x** | Novarouter free Fable 5, Boss Mode, tab grouping |
+| **v3.4.x** | Planning flow, memory, timeout |
+| **v3.3.x** | Novarouter free models, Boss Mode, tab grouping |
 
-[Full Releases](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[Full release history →](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 
 ---
 
-## 🤝 Contributing & SEO
+## 🤝 Contributing
 
-PRs welcome! `git checkout -b feat/xyz` → `npm run build` → PR.
-Add a provider by copying an adapter in `src/lib/`.
+PRs welcome. `git checkout -b feat/xyz` → `npm run type-check && npm test && npm run build` → PR.
 
-**GitHub Topics to add:** `chrome-extension` `ai-assistant` `claude-alternative` `free-ai` `chatgpt-free` `gemini` `groq` `ollama` `browser-automation` `computer-use` `mcp` `mcp-server` `side-panel` `typescript` `openrouter`
+To add a provider: add a preset to `PROVIDERS` in `src/lib/openai-compat.ts`, then add its origin to `connect-src` in `manifest.json`.
+
+**GitHub topics:** `chrome-extension` `ai-assistant` `claude-alternative` `free-ai` `chatgpt-free` `gemini` `groq` `ollama` `browser-automation` `computer-use` `form-autofill` `mcp` `mcp-server` `side-panel` `typescript` `openrouter`
 
 ---
 
 <div align="center">
 
-Built by [staimoorulhassan](https://github.com/staimoorulhassan) · [Live Demo](https://claude-free-extension.vercel.app)
+Built by [staimoorulhassan](https://github.com/staimoorulhassan) · [Live demo](https://claude-free-extension.vercel.app) · MIT licensed
 
 ⭐ **Star this repo if it saved you $20/mo!** ⭐
 
 </div>
+
+
+
+
+
+
+
+

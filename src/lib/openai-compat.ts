@@ -694,7 +694,11 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
 
     const streaming = ab['stream'] === true;
     const anthropicModel = (ab['model'] as string) ?? defaultModel;
-    const resolvedModel = modelMap[anthropicModel] ?? defaultModel;
+    // Only substitute when the map holds an explicit alias for the requested id.
+    // Falling back to defaultModel for ANY unmapped id silently sent a different
+    // model than the user picked (and made the Claude passthrough gate below
+    // misfire), which surfaced as repeated 404/400 "API request failed".
+    const resolvedModel = modelMap[anthropicModel] ?? anthropicModel ?? defaultModel;
     const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     // Anthropic-native passthrough: providers that expose a real /v1/messages
@@ -722,7 +726,7 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
       const authHeaders: Record<string, string> = apiKey
         ? { 'Authorization': `Bearer ${apiKey}`, 'x-api-key': apiKey }
         : {};
-      return fetch(`${anthropicBaseURL}/v1/messages`, {
+      const passResp = await fetch(`${anthropicBaseURL}/v1/messages`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -734,6 +738,17 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
         body: JSON.stringify(passBody),
         signal: init?.signal ?? undefined,
       });
+      // Normalize proxy failures to the same shape as the OpenAI path so the
+      // caller's retry classifier sees "Provider <status>" instead of raw HTML.
+      if (!passResp.ok) {
+        const err = await passResp.text();
+        if (debug) console.error('[openai-compat] ✗ (anthropic passthrough)', passResp.status, err);
+        return new Response(
+          JSON.stringify({ error: { type: 'api_error', message: `Provider ${passResp.status}: ${err.slice(0, 600)}` } }),
+          { status: passResp.status, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return passResp;
     }
 
     // T043: providers that don't support native function calling get the Tier-2
@@ -784,7 +799,13 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
 
     const resp = await fetch(`${baseURL}/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}`, ...extraHeaders },
+      headers: {
+        'Content-Type': 'application/json',
+        // Key-free providers (Pollinations, Ollama, LM Studio) reject a bare
+        // `Bearer ` with 401/403 — omit the header entirely when there's no key.
+        ...(apiKey ? { 'Authorization': `Bearer ${apiKey}` } : {}),
+        ...extraHeaders,
+      },
       body: JSON.stringify(oaiBody),
       signal: init?.signal ?? undefined,
     });
