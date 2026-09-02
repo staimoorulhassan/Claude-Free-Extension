@@ -10,7 +10,7 @@ straight back to the IDE.
 
 ```
 IDE / MCP client  ──stdio──▶  mcp-server  ──HTTP──▶  bridge relay  ◀──WebSocket──  Chrome extension
-     (Claude Desktop,          (5 browser              (this dir,                    (Claude Free,
+     (Claude Desktop,          (10 browser             (this dir,                    (Claude Free,
       VS Code, Cursor,          tools)                 127.0.0.1:8472)                MV3 service worker)
       Windsurf, CLI)
 ```

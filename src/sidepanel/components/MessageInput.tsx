@@ -1,8 +1,9 @@
-import { useState, useRef, useCallback, useEffect, type KeyboardEvent, type ChangeEvent } from 'react';
+import { useState, useRef, useCallback, useEffect, useMemo, type KeyboardEvent, type ChangeEvent } from 'react';
 import { useStore } from '../store';
 import { appendTranscription, getRecognitionCtor, type RecognitionEngine } from '../voice';
 import { matchCommands, parseSlash, type SlashCommand } from '../commands';
 import { ingestFile, DEFAULT_FRAME_COUNT, type IngestKind } from '@/lib/fileIngest';
+import { asSlashCommands, listShortcuts, resolveShortcut, type Shortcut } from '@/lib/shortcuts';
 import type { ContentBlock } from '@/lib/types';
 
 function SendIcon() {
@@ -73,6 +74,7 @@ export function MessageInput() {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [cmdIndex, setCmdIndex] = useState(0);
   const [cmdDismissed, setCmdDismissed] = useState(false);
+  const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -97,10 +99,24 @@ export function MessageInput() {
   const historyIdxRef = useRef(-1);
   const draftRef = useRef('');
 
-  const commandMatches = matchCommands(text);
+  const shortcutCommands = useMemo(() => asSlashCommands(shortcuts), [shortcuts]);
+  const shortcutNames = useMemo(() => shortcutCommands.map(c => c.name), [shortcutCommands]);
+
+  const shortcutFor = useCallback(
+    (name: string) => (shortcutNames.includes(name) ? resolveShortcut(shortcuts, name) : undefined),
+    [shortcuts, shortcutNames]
+  );
+
+  const commandMatches = matchCommands(text, shortcutCommands);
   const cmdOpen = !isStreaming && !cmdDismissed && commandMatches.length > 0;
   const activeIndex = Math.min(cmdIndex, commandMatches.length - 1);
   const activeCmd = commandMatches[activeIndex];
+
+  useEffect(() => {
+    listShortcuts()
+      .then(setShortcuts)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     chrome.storage.local
@@ -205,7 +221,7 @@ export function MessageInput() {
     if (isStreaming) return;
     if (attachments.some(a => a.kind === 'pending')) return;
 
-    const command = attachments.length === 0 ? parseSlash(trimmed) : null;
+    const command = attachments.length === 0 ? parseSlash(trimmed, shortcutNames) : null;
     const unreadable = attachments.filter(a => a.kind === 'unsupported');
     const content: ContentBlock[] = [
       ...attachments.flatMap(a => a.blocks),
@@ -226,18 +242,29 @@ export function MessageInput() {
     setCmdIndex(0);
 
     if (command) {
+      const shortcut = shortcutFor(command.name);
+      if (shortcut) {
+        const prompt = command.args ? `${shortcut.prompt}\n\n${command.args}` : shortcut.prompt;
+        await sendMessage([{ type: 'text', text: prompt }]);
+        return;
+      }
       await runCommand(command.name, command.args);
       return;
     }
 
     setAttachments([]);
     await sendMessage(content);
-  }, [text, attachments, isStreaming, sendMessage, runCommand, pushHistory]);
+  }, [text, attachments, isStreaming, sendMessage, runCommand, pushHistory, shortcutNames, shortcutFor]);
 
   const applyCommand = useCallback(
     (cmd: SlashCommand, submit: boolean) => {
       setCmdDismissed(true);
       setCmdIndex(0);
+      const shortcut = shortcutFor(cmd.name);
+      if (shortcut) {
+        recall(shortcut.prompt);
+        return;
+      }
       if (submit && !cmd.hint) {
         pushHistory(`/${cmd.name}`);
         setText('');
@@ -246,7 +273,7 @@ export function MessageInput() {
       }
       recall(`/${cmd.name} `);
     },
-    [pushHistory, recall, runCommand]
+    [pushHistory, recall, runCommand, shortcutFor]
   );
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {

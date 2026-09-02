@@ -5,7 +5,7 @@
 
 import {
   createOrJoinGroup, setGroupState, getGroupId, forgetGroup, ensureExtensionGroup,
-  getExtensionGroupId, isExtensionGroupId, isExtensionTrackedGroup,
+  getExtensionGroupId, getExtensionGroupIdForWindow, isExtensionGroupId, isExtensionTrackedGroup,
   isTabInExtensionGroup, clearExtensionGroup, restoreExtensionGroup, ensureMcpGroup,
 } from './lib/tabGroups';
 import {
@@ -145,7 +145,7 @@ chrome.runtime.onInstalled.addListener(() => {
 // what happens outside it.
 
 let groupConfinementEnabled = true;
-let confinementLocked = false;
+const confinementLockedByWindow = new Map<number, boolean>();
 
 async function loadConfinementSetting(): Promise<void> {
   try {
@@ -199,22 +199,23 @@ async function evaluateConfinement(windowId?: number): Promise<void> {
     windowId === undefined ? { active: true, lastFocusedWindow: true } : { active: true, windowId },
   );
   if (!active?.id) return;
+  const lockedWindowId = active.windowId;
   const inside = await isTabInTrackedGroup(active.id);
-  if (!inside && !confinementLocked) {
-    confinementLocked = true;
+  if (!inside && !confinementLockedByWindow.get(lockedWindowId)) {
+    confinementLockedByWindow.set(lockedWindowId, true);
     await closeSidePanel();
     notifyConfinement('hide');
-  } else if (inside && confinementLocked) {
-    confinementLocked = false;
+  } else if (inside && confinementLockedByWindow.get(lockedWindowId)) {
+    confinementLockedByWindow.delete(lockedWindowId);
     notifyConfinement('unlock');
   }
 }
 
 /** Full shutdown path: the extension's group (or a task group, under
  * confinement) is gone — stop the agent, close its tabs, close the panel. */
-function confinementClose(): void {
-  if (confinementLocked) return;
-  confinementLocked = true;
+function confinementClose(windowId: number): void {
+  if (confinementLockedByWindow.get(windowId)) return;
+  confinementLockedByWindow.set(windowId, true);
   notifyConfinement('close');
   closeSidePanel();
 }
@@ -227,11 +228,12 @@ chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
 chrome.tabGroups.onRemoved.addListener((removedGroup) => {
   if (!groupConfinementEnabled) return;
   const groupId = removedGroup.id;
+  const windowId = removedGroup.windowId;
   if (isExtensionGroupId(groupId)) {
     clearExtensionGroup(groupId);
-    confinementClose();
+    confinementClose(windowId);
   } else if (isExtensionTrackedGroup(groupId)) {
-    confinementClose();
+    confinementClose(windowId);
   }
 });
 
@@ -970,7 +972,10 @@ async function dispatchComputerAction(action: ComputerAction, tabId: number, ori
       await new Promise(r => setTimeout(r, 120));
       const shot = await captureTabScreenshot(tabId);
       if (!shot.ok) return [{ type: 'text', text: `Screenshot failed — ${shot.error}` }];
-      return [{ type: 'image', source: { type: 'base64', media_type: mediaType, data: shot.data } }];
+      return [
+        { type: 'image', source: { type: 'base64', media_type: mediaType, data: shot.data } },
+        { type: 'text', text: `Screenshot: quality ${shot.quality}, ${shot.data.length} base64 bytes, via ${shot.via}` },
+      ];
     }
 
     case 'navigate': {
@@ -1806,10 +1811,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'GET_CONFINEMENT_STATE') {
     (async () => {
       let inside = false;
-      const groupId = getExtensionGroupId();
       const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const windowId = active?.windowId;
+      const groupId = windowId === undefined
+        ? getExtensionGroupId()
+        : getExtensionGroupIdForWindow(windowId);
       if (active?.id && groupId !== undefined) inside = await isTabInExtensionGroup(active.id);
-      sendResponse({ enabled: groupConfinementEnabled, locked: confinementLocked, groupId, inside });
+      const locked = windowId === undefined
+        ? false
+        : confinementLockedByWindow.get(windowId) === true;
+      sendResponse({ enabled: groupConfinementEnabled, locked, groupId, inside });
     })();
     return true;
   }

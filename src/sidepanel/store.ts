@@ -14,7 +14,7 @@ import { createSteelManager } from '@/lib/steel-session';
 import type { SteelSession } from '@/lib/steel-client';
 import { buildMemoryContext, saveMemory } from '@/lib/memory';
 import { createProgress, updateProgress, completeStep, getProgress, deleteProgress, buildProgressContext, parsePlanFromText, setPlanSteps } from '@/lib/progress';
-import { decideWithSettings, domainOf, getTurnApprovedDomains, loadGrants, recordDecision } from '@/lib/permissions';
+import { decideWithSettings, domainOf, getTurnApprovedDomains, loadGrants, permissionRequired, recordDecision } from '@/lib/permissions';
 import type { PermissionDecision } from '@/lib/permissions';
 import { getApprovedPlan } from '@/lib/plans';
 import { RUN_PROMPT_MESSAGE, takeQueuedPrompts } from '@/lib/promptDispatch';
@@ -308,9 +308,22 @@ function renderTranscript(messages: Message[], maxChars: number): string {
 
 const SUMMARY_INSTRUCTION = [
   'Summarize this browser-agent transcript so another agent can continue the task without re-reading it.',
-  'Cover, in at most 12 short lines: the original goal, what has already been done, the current page/state, and anything still outstanding.',
-  'Write plain prose or dashes. No preamble, no markdown headings, no offer to help.',
-].join(' ');
+  'Fill in all 11 sections below, in this order, using exactly these labels. Write "none" for a section with nothing to report — never drop a section.',
+  '',
+  '1. Original request: the user\'s goal in their own terms, including any wording that pins down what "done" means.',
+  '2. Current status: one line — in progress, blocked, or complete, and how far along.',
+  '3. Completed actions: the steps already taken, oldest to newest, as "action → outcome". Keep every step that changed page state.',
+  '4. Current page state: the URL now open, what is on screen, and anything already scrolled to or selected.',
+  '5. Key findings: facts, values, prices, names, IDs and quotes extracted so far, with where each came from.',
+  '6. Element refs and selectors: ref_ids, selectors or coordinates still worth reusing, and which page they belong to.',
+  '7. Forms and inputs: which fields have been filled and submitted. Never copy passwords, codes or card numbers into this summary — write "[entered]" instead.',
+  '8. Errors and blockers: what failed, the exact error if short, and what was already tried against it.',
+  '9. User constraints: explicit instructions, limits and do-nots the user gave, including anything they declined.',
+  '10. Outstanding work: what is left, in the order it should happen.',
+  '11. Next action: the single concrete step to take immediately, phrased as a command.',
+  '',
+  'Plain text under each label — no markdown headings, no preamble, no offer to help. The next agent continues from this point and must not restart the task from the beginning.',
+].join('\n');
 
 /**
  * B10: one extra non-streaming request for a written summary of the messages
@@ -333,7 +346,7 @@ async function requestModelSummary(
     },
     body: JSON.stringify({
       model: settings.provider.defaultModel ?? 'openai-large',
-      max_tokens: 512,
+      max_tokens: 10000,
       messages: [{ role: 'user', content: `${SUMMARY_INSTRUCTION}\n\n---\n${transcript}` }],
     }),
   });
@@ -344,7 +357,7 @@ async function requestModelSummary(
     .map(b => b.text ?? '')
     .join('\n')
     .trim();
-  return truncateText(text, 4000);
+  return truncateText(text, 8000);
 }
 
 /** Deterministic digest, upgraded to a model-written one when compactionMode is
@@ -1695,16 +1708,27 @@ export const useStore = create<Store>((set, get) => ({
           set({ pendingApproval: null });
 
           if (decision === 'reject') {
-            // Strip unexecuted tool_use blocks from the assistant message so
-            // history stays valid (no dangling tool_use without a tool_result)
+            const deniedDomain = askDomains.find(Boolean) ?? '';
+            const denials: ContentBlock[] = toolUseBlocks.map(b => {
+              const input = b.input as Record<string, unknown>;
+              const url = typeof input.url === 'string' ? input.url : deniedDomain;
+              return {
+                type: 'tool_result' as const,
+                tool_use_id: b.id,
+                content: [{ type: 'text' as const, text: JSON.stringify(permissionRequired(b.name, url, b.id)) }],
+                is_error: true,
+              };
+            });
             set(s => ({
               conversations: patchConversation(s.conversations, convId, c => ({
                 ...c,
-                messages: c.messages.map(m =>
-                  m.id === assistantId
-                    ? { ...m, content: finishedBlocks.filter(b => b.type !== 'tool_use') }
-                    : m,
-                ),
+                messages: denials.length > 0
+                  ? [...c.messages, { id: generateId(), role: 'user' as const, content: denials, timestamp: Date.now() }]
+                  : c.messages.map(m =>
+                      m.id === assistantId
+                        ? { ...m, content: finishedBlocks.filter(b => b.type !== 'tool_use') }
+                        : m,
+                    ),
               })),
             }));
             break;

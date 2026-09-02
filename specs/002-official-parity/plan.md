@@ -168,6 +168,10 @@ Manual checklist [spec.md](spec.md#acceptance-criteria) ke 13 acceptance criteri
 ## 6. Deliverables
 
 - [tasks.md](tasks.md) — numbered TODO list (Phase 4, implementation se pehle)
+- [research.md](research.md) — Phase 0 design decisions (decision / rationale / alternatives)
+- [data-model.md](data-model.md) — entities, storage keys, state transitions
+- [quickstart.md](quickstart.md) — 13 acceptance criteria ke runnable verification steps
+- [traceability.md](traceability.md) — FR-001..FR-070 → implementation → test matrix
 - [contracts/tabContext.md](contracts/tabContext.md), [contracts/mcp-target.md](contracts/mcp-target.md), [contracts/permissions.md](contracts/permissions.md)
 - Implementation per §3
 - README "What's New" + version 3.10.0 + rebuilt `dist/`

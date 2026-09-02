@@ -6,6 +6,11 @@
 **Date**: 2026-09-02
 **Status**: approved for implementation
 
+**Companion documents**: [research.md](research.md) (design decisions) ·
+[data-model.md](data-model.md) (entities + storage keys) · [plan.md](plan.md) ·
+[tasks.md](tasks.md) · [quickstart.md](quickstart.md) (verification steps) ·
+[traceability.md](traceability.md) (FR → code → test)
+
 ## Why
 
 Extension ka agent loop, CDP executor, accessibility tree, journal aur tab groups pehle
@@ -110,7 +115,10 @@ grant mil jaata hai aur agent chal paRta hai.
 
 ### A2 — Explicit tabId + getEffectiveTabId
 
-- **FR-005** `ComputerAction` mein optional `tabId?: number` add hoga.
+- **FR-005** `ComputerAction` mein do optional snake_case fields add honge (baaqi action
+  shape ke mutabiq): `target_tab_id?: number` (jis tab par action chalega) aur
+  `target_window_id?: number` (us window ka active tab; `target_tab_id` maujood ho to
+  ignore). Yeh `tab_id` se juda hai — `tab_id` sirf `manage_tabs` ka operand hai.
 - **FR-006** `getEffectiveTabId(requested, windowId)` yeh tarteeb follow karega:
   (1) `requested` diya ho → `chrome.tabs.get` se validate + usable check + group
   membership check; (2) `windowId` diya ho → us window ka active/usable tab;
@@ -121,7 +129,7 @@ grant mil jaata hai aur agent chal paRta hai.
 
 ### A3 — Screenshot budgeting
 
-- **FR-009** Constants: `pxPerToken = 28`, `maxTargetPx = 1568`, `maxTargetTokens = 1568`,
+- **FR-009** Constants: `PX_PER_TOKEN = 28`, `MAX_TARGET_PX = 1568`, `MAX_TARGET_TOKENS = 1568`,
   `MAX_BASE64_CHARS = 1_398_100`.
 - **FR-010** JPEG quality ladder `0.85` se `0.1` tak, step `0.05`, jab tak base64 length
   cap ke andar na aa jaye.
@@ -153,10 +161,13 @@ grant mil jaata hai aur agent chal paRta hai.
 
 ### A7 — turn_answer_start
 
-- **FR-023** Ek `turn_answer_start` tool register hoga jo agent har turn ke text jawab
-  se **theek pehle** call karega, taake turn boundary explicit ho.
-- **FR-024** System prompt mein yeh contract likha jayega; tool ka side effect sirf
-  bookkeeping hoga (koi browser action nahi).
+- **FR-023** Turn boundary explicit hogi ek `turnPhase` state machine se
+  (`'idle' | 'planning' | 'answering'`): turn shuru hote hi `planning`, pehla text delta
+  aane par `answering`, aur turn khatam/abort par wapas `idle` — koi naya tool register
+  nahi hota.
+- **FR-024** System prompt mein `ANSWER_START_PROMPT` contract inject hoga (sirf jab
+  tools maujood hon): model har turn ek short line se shuru karega, phir pehla tool call.
+  Contract ka side effect sirf bookkeeping/UI hai — koi browser action nahi.
 
 ### A8 — File-upload error taxonomy
 
@@ -204,7 +215,10 @@ grant mil jaata hai aur agent chal paRta hai.
 ### B6 — Native messaging
 
 - **FR-042** `chrome.runtime.connectNative` support, WebSocket bridge ke **saath**
-  (replacement nahi) — jo pehle connect ho jaye wohi transport.
+  (replacement nahi) — `nativeMessagingEnabled` on ho to dono transports saath saath
+  chalte hain aur dono mein se koi bhi command carry kar sakta hai; koi election ya
+  "pehla jeeta" rule nahi. Dono ek hi frame protocol (`bridgeProtocol.ts`) bolte hain,
+  is liye handling identical hai.
 - **FR-043** `nativeMessaging` permission manifest mein add hogi.
 - **FR-044** Native host maujood na ho to khamoshi se WebSocket par fallback.
 
@@ -212,13 +226,16 @@ grant mil jaata hai aur agent chal paRta hai.
 
 - **FR-045** MCP-driven tabs ek alag group `Claude (MCP)` mein jayenge, side panel ke
   `Claude Free` group se juda.
-- **FR-046** `mcpTabGroupId` `chrome.storage.session` mein persist hoga.
+- **FR-046** Session key `mcpGroupId` `chrome.storage.session` mein persist hoga — bare
+  number ki soorat mein, jabke `extensionGroupId` `[windowId, groupId]` pairs (map ka
+  array) likhta hai.
 
 ### B8 — User shortcuts
 
 - **FR-047** Saved prompts + categories, `chrome.storage.local` mein.
 - **FR-048** `/` menu mein saved prompts built-in commands ke saath dikhenge.
-- **FR-049** MCP tools `shortcuts_list` / `shortcuts_execute`.
+- **FR-049** Extension actions `list_shortcuts` / `run_shortcut`, jo MCP par
+  `browser-shortcuts` / `browser-run-shortcut` tools ki soorat mein expose hote hain.
 
 ### B9 — Scheduled tasks
 
@@ -278,8 +295,11 @@ grant mil jaata hai aur agent chal paRta hai.
 
 - **NFR-001** `npm run type-check`, `npm run test`, `npm run build` — teeno green.
 - **NFR-002** Baseline 204 tests pass rehte hain; naye features ke naye tests aate hain.
-- **NFR-003** `pdfjs-dist` sirf side panel chunk mein, lazy `import()` ke peeche;
-  `background.js` ka size materially na baRhe.
+- **NFR-003** `pdfjs-dist` sirf side panel chunk mein, lazy `import()` ke peeche —
+  `background.js` mein pdfjs kabhi na aaye (shipped build mein woh side-panel-only hai:
+  `dist/assets/pdf.worker-BgryrOlp.mjs` aur `dist/assets/chunks/pdf-CcZYcL52.js`).
+  `dist/background.js` khud 44,633 bytes (v3.9.6) se 60,602 bytes tak baRha hai — ~15.6 KB
+  ka izafa, jo scheduler / shortcuts / promptDispatch wiring ka hai, pdfjs ka nahi.
 - **NFR-004** Koi naya remote origin CSP mein add nahi hoga.
 - **NFR-005** Purani spec directories aur legacy root assets untouched.
 

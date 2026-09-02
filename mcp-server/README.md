@@ -35,9 +35,35 @@ report back what happened.
 |------|-------------|
 | `browser-status` | Check the bridge and extension connection. Starts the local relay automatically. |
 | `browser-config` | Read the extension's provider/model settings and flag missing setup. API keys are never returned. |
-| `browser-execute` | Run one of 25 browser actions: navigate, screenshot, read_page, get_page_text, find, clicks, drag, type, key, scroll, wait, execute_js, manage_tabs, web_search, web_fetch, discover_site, sitemap_urls, read_page_state, tabs_context, ask_user |
-| `browser-diagnostics` | Console errors, failed network requests, viewport and page content for the current page |
+| `browser-execute` | Run one of 30 browser actions: navigate, screenshot, read_page, read_page_state, get_page_text, find, tabs_context, clicks, click_element, drag, type, type_text, key, scroll, wait, execute_js, manage_tabs, ask_user, web_search, web_fetch, discover_site, sitemap_urls, and the five batch-form actions |
+| `browser-list-tabs` | Every open tab with its `id`, `title`, `url`, `windowId`, `groupId` and whether it is in the Claude Free group — the discovery step before targeting one |
+| `browser-console` | The page's console messages, with an errors-only filter, an optional regex `pattern`, and an explicit `clear` |
+| `browser-network` | The page's network requests, filterable by `urlPattern`, with `limit` and an explicit `clear` |
+| `browser-shortcuts` | List the user's saved prompts (name, slash name, id, category) |
+| `browser-run-shortcut` | Run one saved prompt in the extension's side panel, by name or id |
+| `browser-diagnostics` | Console errors, failed network requests, viewport and page content for one page |
 | `browser-test` | Run a scripted test with per-step assertions and get pass/fail back |
+
+### 🎯 Targeting one specific tab
+
+By default a browser tool acts on the **last-focused window's active tab**. Pass
+`target_tab_id` to pin it to an exact tab instead — focus can then be anywhere:
+
+```jsonc
+browser-list-tabs {}
+// → { tabs: [ { id: 481, title: "Dashboard", windowId: 12, active: false }, … ] }
+
+browser-execute { "action": "screenshot", "target_tab_id": 481 }
+browser-console { "target_tab_id": 481, "onlyErrors": true }
+```
+
+- Accepted by `browser-execute` · `browser-diagnostics` · `browser-console` ·
+  `browser-network` · `browser-test` (per step)
+- `target_window_id` targets that window's active tab; ignored when
+  `target_tab_id` is present
+- A stale id, or one outside the Claude Free group, falls back to the focused tab
+  and **says so in the result** — it never runs silently on the wrong tab
+- Every result carries a `tabContext` block naming the tab it actually ran on
 
 Results come back as a JSON summary — page content, console errors, network errors,
 timings — with screenshots attached as image blocks. See

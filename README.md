@@ -30,8 +30,8 @@
 ### 🖥️ Browser control & reliability
 
 - Every tool result now echoes **which tab it ran on** plus the other tabs available — the agent stops acting on the wrong tab
-- Explicit per-action tab targeting (`target_tab_id`), with a safe fallback to the active tab
-- Screenshots are budgeted down a **JPEG quality ladder**, so a big page never blows the request size limit
+- Explicit per-action tab targeting (`target_tab_id`), with a safe fallback to the active tab that **names the fallback in the result** rather than running silently on the wrong tab
+- Screenshots are budgeted down a **JPEG quality ladder**, so a big page never blows the request size limit — and each one reports its final quality and byte size
 - The on-page visual indicator hides itself before each action — it never appears in a screenshot or intercepts a click
 - `read_page` accepts a depth limit and inlines `<select>` options
 - The agent opens each turn with a one-line statement of what it is about to do
@@ -39,14 +39,16 @@
 
 ### 🧰 New tools
 
-- Read the page's **console messages** and **network requests** directly, with an errors-only filter
-- List every open tab
+- Read the page's **console messages** and **network requests** directly, with an errors-only filter — no full page round needed
+- `browser-list-tabs` lists every open tab with its id, window and group
 - Upload files through the DevTools protocol, with a `DataTransfer` fallback
+- MCP grows from 5 browser tools to **10**
 
 ### 🛡️ Safety & autonomy
 
 - **Plan mode** — pick "ask", "follow a plan" (the agent must submit a plan and get it approved before it can act), or "skip all permission checks"
 - **Per-domain permissions** — an approval prompt offers four scopes: this chat, this session, always, or ask every time. Revocable from Settings
+- A refusal is a **structured tool result**, not a dead turn — the model is told which tool and URL were denied, so it can ask for a different scope instead of losing the thread
 
 ### ⚡ Productivity
 
@@ -56,7 +58,7 @@
 - Automatic and manual **conversation compaction**, optionally with a model-written summary instead of the deterministic digest
 - A **context meter** in the header — tokens used against the model's window, amber then red as it fills
 - Show/hide and expand/collapse thinking blocks; reasoning from OpenAI-compatible providers is now shown as a real thinking block
-- **Saved shortcuts** you can run by name
+- **Saved shortcuts** appear in the same `/` menu as the built-in commands, and can be run from MCP by name
 - **Scheduled tasks** that fire on a cadence and hand the prompt to the side panel — or queue it until the panel next opens
 
 ### 📎 Files as a knowledgebase
@@ -309,11 +311,19 @@ Before v3.9.6, Boss Mode still hit the per-round approval pause and demanded a m
 | **Task timeout** | 0 – 120 min, `0` = unlimited | Raise it for long projects; the timeout message now names the configured value |
 | **Computer use** | on | Master switch for browser control |
 | **Ask for approval** | on | Reads never ask; Boss Mode skips this entirely |
+| **Plan mode** | `ask` | `ask` · `follow_a_plan` (agent must get a plan approved first) · `skip_all_permission_checks` |
 | **Boss mode** | off | Full authority — see above |
 | **Cross-session memory** | on | Remembers site structures between sessions |
-| **Group confinement** | on | Confines the extension to its own "Claude Free" tab group |
+| **Group confinement** | on | Confines the extension to its own "Claude Free" tab group, per window |
+| **Show thinking** | on | Off hides thinking blocks entirely; `/thinking on\|off` flips it |
+| **Thinking expanded** | off | Render thinking blocks already open |
+| **Auto compaction** | on | Compacts the **stored** conversation, so the saving persists |
+| **Compaction threshold** | `0.75` of the context window | Header chip turns amber here, red at `0.9` |
+| **Compaction mode** | `digest` | `digest` = deterministic; `model` = one extra request for a written summary, falling back to digest |
+| **Video frames** | `6` | Frames sampled from an attached video |
 | **Fast mode** | off | Low temperature, pruned history, minimal tokens |
 | **MCP connection** | off | Reveals a green **Copy MCP Code** button when connected |
+| **Native messaging** | off | Second bridge transport; needs a host manifest installed |
 | **Steel stealth browser** | off | Optional API key + auto-solve CAPTCHAs |
 | **Voice input language** | `en-US` | Any BCP-47 code |
 | **Theme** | auto | Auto / light / dark |
@@ -348,19 +358,30 @@ src/
 │   ├── toolCallPolyfill.ts    # Tier-2 XML <tool_call> for providers without function calling
 │   ├── computer-use.ts        # computer tool schema + dispatch
 │   ├── tools.ts               # tool registry
+│   ├── tabContext.ts          # tab targeting + the tabContext envelope on every result
+│   ├── screenshot.ts          # dimension + byte budgeting (JPEG quality ladder)
+│   ├── contextMeter.ts        # context usage from provider usage, or a local estimate
+│   ├── fileIngest.ts          # attachments → blocks (text, PDF pages, images, video frames)
+│   ├── permissions.ts         # per-domain tool grants; decide() is pure
+│   ├── plans.ts               # plan mode storage (update_plan, approve/reject)
+│   ├── shortcuts.ts           # saved prompts, projected into the / menu
+│   ├── scheduler.ts           # scheduled tasks — one-shot alarms from a pure nextRun()
+│   ├── promptDispatch.ts      # background → side panel prompt handoff
+│   ├── bridgeProtocol.ts      # the frame protocol both bridge transports speak
+│   ├── nativeBridge.ts        # native-messaging transport (off by default)
 │   ├── memory.ts              # cross-session memory
 │   ├── progress.ts            # task/plan/step tracker
 │   ├── journal.ts             # crash-resilient checkpoints
 │   ├── tokenOptimizer.ts      # sliding window, screenshot budget, deterministic recap
 │   ├── models.ts              # live model-list fetch
 │   ├── webResearch.ts         # web_search / web_fetch / discover_site / sitemap_urls
-│   ├── tabGroups.ts           # "Claude Free" group isolation
+│   ├── tabGroups.ts           # per-window "Claude Free" + shared "Claude (MCP)" groups
 │   ├── recordings.ts          # action recording & replay
 │   └── steel-*.ts             # Steel stealth browser client
-├── sidepanel/                 # React UI — store.ts holds the agent loop
+├── sidepanel/                 # React UI — store.ts holds the agent loop, commands.ts the / table
 └── options/                   # full-page settings
 bridge/server.mjs              # relay: HTTP (IDE) ⇄ WebSocket (extension) on :8472
-mcp-server/                    # MCP tools: project, system, todo, browser_*
+mcp-server/                    # MCP tools: project, system, todo, browser-*
 ```
 
 ### Request flow
@@ -381,8 +402,11 @@ MessageInput → store.sendMessage()
 2. Parse SSE and accumulate text and `tool_use` blocks incrementally
 3. Flush any unclosed block after the stream ends — **this is what fixed the dropped tool calls**
 4. If `stop_reason !== 'tool_use'` → done
-5. Gate approval (skipped for reads and in Boss Mode; never skipped for `execute_js`)
-6. Execute the tool calls, append results as a `user` message, record progress, loop
+5. Gate approval — per-domain grants first (`allow_once` · this site · all chats · session), then the legacy switch. Reads never ask; Boss Mode skips it; `execute_js` never skips
+6. Execute the tool calls, append results as a `user` message with their `tabContext`, record progress, loop
+7. Compact the stored conversation when it crosses the threshold, and update the header's context meter
+
+A denial is not an error: the model gets a `permission_required` tool result naming the tool and URL, so the transcript stays valid and it can ask for a different scope.
 
 ---
 
@@ -400,7 +424,7 @@ Copy a config from `mcp-server/config/` into your IDE, or flip **MCP Connection*
 IDE ──stdio──▶ mcp-server ──HTTP──▶ bridge:8472 ◀──WS── extension ──CDP──▶ Chrome tab
 ```
 
-Tools: `list-project-tree` · `read-file` · `search-files` · `run-command` · `get-package-info` · `system-info` · `todo-*` · `browser-execute` (all 30 actions) · `browser-diagnostics` · `browser-test` · `browser-status` · `browser-config`. See `mcp-server/README.md` and `SETUP-IDE-BROWSER.md`.
+Tools: `list-project-tree` · `read-file` · `search-files` · `run-command` · `get-package-info` · `system-info` · `todo-*` · `browser-execute` (all 30 actions) · `browser-list-tabs` · `browser-console` · `browser-network` · `browser-shortcuts` · `browser-run-shortcut` · `browser-diagnostics` · `browser-test` · `browser-status` · `browser-config`. See `mcp-server/README.md` and `SETUP-IDE-BROWSER.md`.
 
 ---
 
@@ -415,6 +439,14 @@ npm test             # 473 vitest + 52 spec tests = 525 passing
 
 Conversations **and** settings both persist in `chrome.storage.local` (unlimited storage). `chrome.storage.sync` is no longer used — its 8 KB per-item cap threw on long custom system prompts, so `getSettings()` migrates any legacy sync copy on first read and then removes it. Note that `chrome.storage.local.get([])` resolves to `{}` while `get(null)` returns every key — that single difference silently disabled two whole features before v3.9.6.
 
+Conversation writes are **read-merge-write** (`upsertConversation` / `removeConversation`), not full-array overwrites, and the side panel merges `chrome.storage.onChanged` live — that is what stops two windows from erasing each other's history. The conversation that is currently streaming is deliberately excluded from the merge.
+
+`dist/` is committed, and CI rebuilds from a clean checkout and compares **byte for byte** — so a source change without `npm run build` fails the `Verify dist is in sync with source` step. `pdfjs-dist` is behind a lazy `import()` so it lands in a side-panel chunk only; `dist/background.js` must never contain it.
+
+### How 3.10.0 was specified
+
+`specs/002-official-parity/` carries the whole paper trail — [spec.md](specs/002-official-parity/spec.md) (70 functional requirements), [research.md](specs/002-official-parity/research.md) (16 design decisions), [data-model.md](specs/002-official-parity/data-model.md) (32 entities + the storage-key table), [plan.md](specs/002-official-parity/plan.md), [tasks.md](specs/002-official-parity/tasks.md), [quickstart.md](specs/002-official-parity/quickstart.md) (13 runnable acceptance checks) and [traceability.md](specs/002-official-parity/traceability.md) (every FR → its code → its test). `.specify/memory/constitution.md` holds the rules those documents answer to.
+
 ---
 
 ## 🛠️ Troubleshooting
@@ -422,7 +454,7 @@ Conversations **and** settings both persist in `chrome.storage.local` (unlimited
 <details>
 <summary><b>"API request failed" on every message</b></summary>
 
-1. Confirm the version reads **3.9.6** in `chrome://extensions` — most of these failures were fixed in this release.
+1. Confirm the version reads **3.10.0** in `chrome://extensions` — most of these failures were fixed in 3.9.6 and carried forward.
 2. Free endpoints throttle hard. A `5xx` after 3 attempts means the provider dropped the request — retry, or switch provider.
 3. A `401`/`403` means the key is wrong or missing. A `404`/`400` usually means the **model id** does not exist on that provider — press ↻ next to Model and pick from the fetched list.
 4. Using a custom base URL? Its origin must be in `connect-src` inside `manifest.json`, otherwise Chrome's CSP blocks the request before it leaves the browser.
@@ -454,6 +486,27 @@ Turn **Boss Mode** on. Batch actions plus no approval pauses is the fast path. I
 <summary><b>MCP won't connect</b></summary>
 
 Start `bridge/server.mjs`, verify port `8472` is free, enable **MCP Connection** in Settings, and check `ws://127.0.0.1:8472` is present in the manifest CSP.
+
+</details>
+
+<details>
+<summary><b>An MCP call keeps hitting the wrong tab</b></summary>
+
+Without a target, a browser tool runs on the **last-focused window's active tab** — and your IDE having focus does not change which Chrome tab that is. Call `browser-list-tabs`, then pass the id you want as `target_tab_id`. If the result's `tabContext` names a different tab than you asked for, the id was stale or outside the Claude Free group; the result says which fallback was used.
+
+</details>
+
+<details>
+<summary><b>A scheduled task never fired</b></summary>
+
+Chrome does not run alarms while the browser is fully closed — the task fires at the next launch instead. Confirm the extension shows **3.10.0** (older builds lack the `alarms` permission), and that you approved the permission prompt after upgrading. If the side panel was shut, the prompt is queued and handed over the next time it opens.
+
+</details>
+
+<details>
+<summary><b>An attached PDF or video came back empty</b></summary>
+
+A scanned PDF has no text layer — page images are sent instead, which needs a vision-capable model. Video frames need vision too; on a text-only model the attachment reports itself as unsupported rather than being dropped. Check the provider's vision support in the table above.
 
 </details>
 

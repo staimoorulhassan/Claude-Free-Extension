@@ -119,15 +119,24 @@ enabled — it reconnects within a few seconds on its own.
 The assistant sees console errors and failed network requests from every step, so
 when something breaks it can tell you what broke — and fix it — before moving on.
 
-## The five browser tools
+## The ten browser tools
 
 | Tool | What it does |
 |---|---|
 | `browser-status` | Is the bridge up and is Chrome connected? Start here when something is off. |
 | `browser-config` | What provider, model, and settings is the extension using? Flags missing setup. |
-| `browser-execute` | Run one browser action — all 25 of them, from `navigate` to `execute_js`. |
+| `browser-execute` | Run one browser action — all 30 of them, from `navigate` to `execute_js`. |
+| `browser-list-tabs` | Every open tab with its id, title, url, window and group — the step before targeting one. |
+| `browser-console` | The page's console messages, errors-only or filtered by a regex. |
+| `browser-network` | The page's network requests, filtered by url pattern. |
+| `browser-shortcuts` | List the user's saved prompts. |
+| `browser-run-shortcut` | Run one saved prompt in the extension's side panel. |
 | `browser-diagnostics` | Console errors, failed requests, viewport, and page content right now. |
 | `browser-test` | Run a scripted test with assertions and get pass/fail per step. |
+
+By default these act on the **last-focused window's active tab** — your IDE having
+focus does not change which Chrome tab that is. To pin one, call `browser-list-tabs`
+and pass the id as `target_tab_id`; every result names the tab it actually ran on.
 
 ---
 
