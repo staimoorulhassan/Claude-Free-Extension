@@ -573,11 +573,11 @@ schema — paanch agents ek hi enum par larte, is liye reserve rakha gaya.
   check propose hoga).
   **F** [README.md](../../README.md) · **V** manual read
 
-- [ ] **T098** `npm run build` (final) → `dist/` commit ke saath. CI `dist/` ko
+- [x] **T098** `npm run build` (final) → `dist/` commit ke saath. CI `dist/` ko
   byte-for-byte verify karta hai, is liye build **commit se pehle** aakhri step hai.
   **V** `git status` mein `dist/` staged
 
-- [ ] **T099** Commit — detailed message: 002 spec reference, buckets A/B, D1-D14 mein se
+- [x] **T099** Commit — detailed message: 002 spec reference, buckets A/B, D1-D14 mein se
   kaunse fix hue, naye permissions ki wajah, aur security note. Tag/release sirf user
   kehne par.
   **V** `git log -1 --stat`
