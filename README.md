@@ -1,13 +1,13 @@
 <div align="center">
 
-# 🤖 Claude Free Extension — Free AI Browser Assistant + Boss Mode & Computer Use (v3.9.6)
+# 🤖 Claude Free Extension — Free AI Browser Assistant + Boss Mode & Computer Use (v3.10.0)
 
 > **The best free Claude alternative for Chrome.** A ChatGPT-style AI side panel powered by **any free LLM** — Gemini, DeepSeek, Groq, OpenRouter, Ollama, Pollinations — with **Boss Mode**, **full browser computer use**, **batch form automation**, and an **MCP server** that lets your IDE drive your real Chrome. No subscription. No credit card. 100% open-source.
 
-[![Version 3.9.6](https://img.shields.io/badge/version-3.9.6-ef4444.svg?style=for-the-badge)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[![Version 3.10.0](https://img.shields.io/badge/version-3.10.0-ef4444.svg?style=for-the-badge)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 [![Chrome Extension](https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/mv3/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.5-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Tests 204 passing](https://img.shields.io/badge/tests-204%20passing-16a34a.svg)](#-development--testing)
+[![Tests 525 passing](https://img.shields.io/badge/tests-525%20passing-16a34a.svg)](#-development--testing)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Free AI](https://img.shields.io/badge/AI-Free%20Providers-16a34a.svg)](#-supported-providers-16-free-llms)
 [![MCP](https://img.shields.io/badge/MCP-Server-purple.svg)](#-mcp-server)
@@ -15,13 +15,104 @@
 
 **Free AI in your browser. Boss Mode on. Zero API cost to start.**
 
-[🚀 Install in 60s](#-install-in-60-seconds) · [🔥 What's New in v3.9.6](#-whats-new-in-v396--reliability-release) · [🎯 Free Providers](#-supported-providers-16-free-llms) · [🖥️ Computer Use](#️-browser-computer-use) · [⚡ Batch Forms](#-batch-form-automation) · [🔴 Boss Mode](#-boss-mode) · [🔌 MCP Server](#-mcp-server) · [🛠️ Troubleshooting](#️-troubleshooting) · [📦 Releases](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[🚀 Install in 60s](#-install-in-60-seconds) · [🔥 What's New in 3.10.0](#-whats-new-in-3100) · [🎯 Free Providers](#-supported-providers-16-free-llms) · [🖥️ Computer Use](#️-browser-computer-use) · [⚡ Batch Forms](#-batch-form-automation) · [🔴 Boss Mode](#-boss-mode) · [🔌 MCP Server](#-mcp-server) · [🛠️ Troubleshooting](#️-troubleshooting) · [📦 Releases](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 
-<img src="docs/screenshots/demo-banner.svg" width="900" alt="Claude Free Extension v3.9.6 - free AI browser assistant with Boss Mode, MCP server and computer use"/>
+<img src="docs/screenshots/demo-banner.svg" width="900" alt="Claude Free Extension v3.10.0 - free AI browser assistant with Boss Mode, MCP server and computer use"/>
 
 **Keywords:** `chrome extension` `free ai assistant` `claude alternative` `free chatgpt` `gemini free` `groq free` `openrouter free` `browser automation` `computer use` `form autofill` `mcp server` `ollama` `side panel` `ai agent`
 
 </div>
+
+---
+
+## 🔥 What's New in 3.10.0
+
+### 🖥️ Browser control & reliability
+
+- Every tool result now echoes **which tab it ran on** plus the other tabs available — the agent stops acting on the wrong tab
+- Explicit per-action tab targeting (`target_tab_id`), with a safe fallback to the active tab
+- Screenshots are budgeted down a **JPEG quality ladder**, so a big page never blows the request size limit
+- The on-page visual indicator hides itself before each action — it never appears in a screenshot or intercepts a click
+- `read_page` accepts a depth limit and inlines `<select>` options
+- The agent opens each turn with a one-line statement of what it is about to do
+- Clearer file-upload error messages
+
+### 🧰 New tools
+
+- Read the page's **console messages** and **network requests** directly, with an errors-only filter
+- List every open tab
+- Upload files through the DevTools protocol, with a `DataTransfer` fallback
+
+### 🛡️ Safety & autonomy
+
+- **Plan mode** — pick "ask", "follow a plan" (the agent must submit a plan and get it approved before it can act), or "skip all permission checks"
+- **Per-domain permissions** — an approval prompt offers four scopes: this chat, this session, always, or ask every time. Revocable from Settings
+
+### ⚡ Productivity
+
+- **Slash commands** in the composer — `/retry` · `/compact` · `/clear` · `/new` · `/context` · `/thinking` · `/help` — with autocomplete
+- ↑ recalls previous messages, and the history survives a panel reopen
+- A **retry** button on the last assistant reply
+- Automatic and manual **conversation compaction**, optionally with a model-written summary instead of the deterministic digest
+- A **context meter** in the header — tokens used against the model's window, amber then red as it fills
+- Show/hide and expand/collapse thinking blocks; reasoning from OpenAI-compatible providers is now shown as a real thinking block
+- **Saved shortcuts** you can run by name
+- **Scheduled tasks** that fire on a cadence and hand the prompt to the side panel — or queue it until the panel next opens
+
+### 📎 Files as a knowledgebase
+
+- Attach PDFs, Markdown, text, code, CSV/JSON, images and short videos
+- PDF text is extracted per page; videos are sampled into frames
+- Unsupported files now say so instead of being silently dropped
+
+### 🪟 Windows & groups
+
+- Each browser window's side panel keeps its **own conversation**
+- Conversation saves are merged instead of overwriting — two windows no longer erase each other's history
+- The history list syncs live across windows
+- Group confinement is per-window; MCP-opened tabs go into their own **"Claude (MCP)"** group
+
+### 🔐 New permissions in 3.10.0 — and why
+
+| Permission | Why it is needed |
+|---|---|
+| `alarms` | Scheduled tasks need to wake the service worker at a set time — MV3 workers are terminated when idle |
+| `notifications` | Tells you a scheduled task ran, since it may fire while the panel is closed |
+| `nativeMessaging` | Optional native host transport alongside the WebSocket bridge — **off by default** |
+
+Adding permissions triggers a fresh Chrome Web Store review.
+
+### 🎯 Targeting a specific tab from MCP
+
+`browser-list-tabs` returns the ids; pass one as `target_tab_id` on the next call and it runs on that exact tab even when focus is elsewhere.
+
+```jsonc
+// 1 — get the ids
+browser-list-tabs {}
+// → { tabs: [ { id: 481, title: "Dashboard", url: "…", windowId: 12, active: false }, … ] }
+
+// 2 — act on tab 481, whatever happens to be focused
+browser-execute { "action": "screenshot", "target_tab_id": 481 }
+browser-execute { "action": "click_element", "selector": "#save", "target_tab_id": 481 }
+```
+
+- Omit `target_tab_id` and the old behaviour applies — the last-focused window's active tab
+- A stale id, or one outside the Claude Free group, falls back to the focused tab
+- Accepted by `browser-execute` · `browser-diagnostics` · `browser-console` · `browser-network` · `browser-test` (per step)
+- `target_window_id` targets that window's active tab instead, and is ignored when `target_tab_id` is given
+
+### ⚠️ Security: the local bridge has no authentication
+
+> **⚠️ Warning — the bridge is unauthenticated.**
+>
+> `bridge/server.mjs` listens on `127.0.0.1:8472` and responds with `Access-Control-Allow-Origin: *`. Therefore:
+>
+> - **Any page you visit** while the bridge is running can `POST` to it and drive your browser.
+> - **Any local process** can claim the extension WebSocket.
+>
+> Run the bridge **only on a machine you trust**, **only while you need it**, and **stop it afterwards**.
+>
+> A token + origin check is planned for the next spec.
 
 ---
 
@@ -89,7 +180,7 @@ A **free AI browser assistant** and the best free alternative to Claude Pro & Ch
 
 > **No build needed — `dist/` ships pre-built.**
 
-1. **Download** `claude-free-extension-v3.9.6.zip` from the [latest release](https://github.com/staimoorulhassan/Claude-Free-Extension/releases/latest) → unzip
+1. **Download** `claude-free-extension-v3.10.0.zip` from the [latest release](https://github.com/staimoorulhassan/Claude-Free-Extension/releases/latest) → unzip
 2. Chrome → `chrome://extensions` → enable **Developer mode** (top-right)
 3. **Load unpacked** → select the unzipped folder
 4. Pin 📌 "Claude Free" → press `Ctrl+E` (`Cmd+E` on Mac) on any page
@@ -106,7 +197,7 @@ npm run build          # → dist/
 # chrome://extensions → Developer mode → Load unpacked → select dist/
 ```
 
-**Upgrading from an older version:** `chrome://extensions` → click the reload ↻ icon → reopen the side panel. The version should read **3.9.6** — that is how you confirm the new build actually loaded.
+**Upgrading from an older version:** `chrome://extensions` → click the reload ↻ icon → reopen the side panel. The version should read **3.10.0** — that is how you confirm the new build actually loaded. Chrome will also ask you to re-approve the extension, because 3.10.0 adds three permissions ([why](#new-permissions-in-3100--and-why)).
 
 ---
 
@@ -319,10 +410,10 @@ Tools: `list-project-tree` · `read-file` · `search-files` · `run-command` · 
 npm run dev          # build + watch → reload dist/ in chrome://extensions after each change
 npm run build        # production build → dist/
 npm run type-check   # tsc --noEmit
-npm test             # 152 vitest + 52 spec tests = 204 passing
+npm test             # 473 vitest + 52 spec tests = 525 passing
 ```
 
-Conversations persist in `chrome.storage.local` (unlimited storage); settings in `chrome.storage.sync` (~100 KB cap). Note that `chrome.storage.local.get([])` resolves to `{}` while `get(null)` returns every key — that single difference silently disabled two whole features before v3.9.6.
+Conversations **and** settings both persist in `chrome.storage.local` (unlimited storage). `chrome.storage.sync` is no longer used — its 8 KB per-item cap threw on long custom system prompts, so `getSettings()` migrates any legacy sync copy on first read and then removes it. Note that `chrome.storage.local.get([])` resolves to `{}` while `get(null)` returns every key — that single difference silently disabled two whole features before v3.9.6.
 
 ---
 
@@ -372,6 +463,7 @@ Start `bridge/server.mjs`, verify port `8472` is free, enable **MCP Connection**
 
 | Version | Highlights |
 |---|---|
+| **v3.10.0** | **Official-parity release** — tab-context echo on every tool result, explicit `target_tab_id` targeting, screenshot byte budgeting, indicator hidden before each action, `read_page` depth + inline `<select>` options, console/network reader tools, `list_tabs`, CDP file upload, plan mode, per-domain permissions, native-messaging transport, separate `Claude (MCP)` group, saved shortcuts, scheduled tasks, model-written compaction, slash commands + `/retry`, up-arrow recall, context meter, thinking show/hide, PDF/Markdown/video knowledgebase attachments, per-window conversations with merged saves and live cross-window sync. Adds the `alarms`, `notifications` and `nativeMessaging` permissions |
 | **v3.9.6** | **Reliability release** — key-free `Authorization` fix, honest model resolution, passthrough error normalization, empty-stream retry, status-anchored error messages, cross-session memory & progress tracker revived, dropped-tool-call fix, Boss Mode acts instead of asking, read-aware approval gate, batch form pipeline documented, `auto_submit` and `fill_form_batch` hardened (native value setter for React/Vue). Also ships two previously untagged fixes: blank screenshot after scroll (`captureVisibleTab` primary, CDP no-clip fallback) and the invalid microphone permission / widened CSP `connect-src` |
 | **v3.9.5** | Batch ad upload — `collect_all_fields`, `fill_form_batch`, `upload_media`, `validate_form`, `auto_submit`; screenshot-free page verification |
 | **v3.9.4** | Extension + MCP server bundled in one release |

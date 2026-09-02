@@ -1,6 +1,6 @@
 {
   "name": "claude-free",
-  "version": "3.9.6",
+  "version": "3.10.0",
   "private": true,
   "scripts": {
     "dev": "vite build --watch --mode development",
@@ -13,6 +13,7 @@
   "dependencies": {
     "highlight.js": "^11.11.1",
     "katex": "^0.16.47",
+    "pdfjs-dist": "4.10.38",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^9.0.1",

@@ -465,8 +465,26 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
 
         const reader = openaiStream.getReader();
         let buf = '', blockIdx = 0, textOpen = false, anyBlock = false;
-        let outTokens = 0, stopReason = 'end_turn';
+        // F6: reasoning models (DeepSeek R1, Qwen QwQ, o-series via OpenRouter) put
+        // their chain of thought in a separate delta field. It is streamed as its own
+        // `thinking` content block so showThinking works on every provider, not just
+        // an Anthropic passthrough — the alternative is dumping raw reasoning into the
+        // visible answer text.
+        let thinkingOpen = false;
+        // A5/D8: the streaming path used to report input_tokens: 0 forever, which left
+        // the context meter with nothing to read. stream_options.include_usage is
+        // already requested below, so prompt_tokens is available.
+        let inTokens = 0, outTokens = 0, stopReason = 'end_turn';
         const toolMap: Record<number, number> = {};
+
+        /** Closes whichever block is currently open so a new one can start. */
+        const closeOpenBlock = () => {
+          if (!textOpen && !thinkingOpen) return;
+          enq(sse('content_block_stop', { type: 'content_block_stop', index: blockIdx }));
+          blockIdx++;
+          textOpen = false;
+          thinkingOpen = false;
+        };
 
         while (true) {
           const { done, value } = await reader.read();
@@ -483,15 +501,32 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
             try { chunk = JSON.parse(raw); } catch { continue; }
 
             if (chunk['usage'] && !chunk['choices']) {
+              inTokens = (chunk['usage'] as Record<string, number>)['prompt_tokens'] ?? inTokens;
               outTokens = (chunk['usage'] as Record<string, number>)['completion_tokens'] ?? outTokens;
               continue;
             }
             const choice = (chunk['choices'] as Record<string, unknown>[])?.[0];
             if (!choice) continue;
             const delta = (choice['delta'] ?? {}) as Record<string, unknown>;
-            if (chunk['usage']) outTokens = (chunk['usage'] as Record<string, number>)['completion_tokens'] ?? outTokens;
+            if (chunk['usage']) {
+              inTokens = (chunk['usage'] as Record<string, number>)['prompt_tokens'] ?? inTokens;
+              outTokens = (chunk['usage'] as Record<string, number>)['completion_tokens'] ?? outTokens;
+            }
+
+            // `reasoning_content` (DeepSeek, Qwen) / `reasoning` (OpenRouter) always
+            // arrives before the visible answer, so it opens its own block first.
+            const reasoning = delta['reasoning_content'] ?? delta['reasoning'];
+            if (typeof reasoning === 'string' && reasoning) {
+              if (!thinkingOpen) {
+                closeOpenBlock();
+                thinkingOpen = true; anyBlock = true;
+                enq(sse('content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'thinking', thinking: '' } }));
+              }
+              enq(sse('content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'text_delta', text: reasoning } }));
+            }
 
             if (delta['content']) {
+              if (thinkingOpen) closeOpenBlock();
               if (!textOpen) {
                 textOpen = true; anyBlock = true;
                 enq(sse('content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'text', text: '' } }));
@@ -500,7 +535,7 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
             }
 
             if (Array.isArray(delta['tool_calls'])) {
-              if (textOpen) { enq(sse('content_block_stop', { type: 'content_block_stop', index: blockIdx })); blockIdx++; textOpen = false; }
+              if (textOpen || thinkingOpen) closeOpenBlock();
               for (const tc of delta['tool_calls'] as Record<string, unknown>[]) {
                 const ti = (tc['index'] as number) ?? 0;
                 if (!(ti in toolMap)) {
@@ -517,13 +552,13 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
           }
         }
 
-        if (textOpen) enq(sse('content_block_stop', { type: 'content_block_stop', index: blockIdx }));
+        if (textOpen || thinkingOpen) enq(sse('content_block_stop', { type: 'content_block_stop', index: blockIdx }));
         if (!anyBlock) {
           enq(sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }));
           enq(sse('content_block_stop', { type: 'content_block_stop', index: 0 }));
         }
         for (const bi of Object.values(toolMap)) enq(sse('content_block_stop', { type: 'content_block_stop', index: bi }));
-        enq(sse('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: outTokens } }));
+        enq(sse('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { input_tokens: inTokens, output_tokens: outTokens } }));
         enq(sse('message_stop', { type: 'message_stop' }));
       } catch (e) {
         enq(sse('error', { type: 'error', error: { type: 'api_error', message: String((e as Error)?.message ?? e) } }));
@@ -546,7 +581,7 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
 async function buildTier2AnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropicModel: string, msgId: string): Promise<ReadableStream<Uint8Array>> {
   const dec = new TextDecoder();
   const reader = openaiStream.getReader();
-  let buf = '', fullText = '', outTokens = 0, finishReason = 'stop';
+  let buf = '', fullText = '', inTokens = 0, outTokens = 0, finishReason = 'stop';
 
   while (true) {
     const { done, value } = await reader.read();
@@ -561,7 +596,10 @@ async function buildTier2AnthropicStream(openaiStream: ReadableStream<Uint8Array
       if (raw === '[DONE]') continue;
       let chunk: Record<string, unknown>;
       try { chunk = JSON.parse(raw); } catch { continue; }
-      if (chunk['usage']) outTokens = (chunk['usage'] as Record<string, number>)['completion_tokens'] ?? outTokens;
+      if (chunk['usage']) {
+        inTokens = (chunk['usage'] as Record<string, number>)['prompt_tokens'] ?? inTokens;
+        outTokens = (chunk['usage'] as Record<string, number>)['completion_tokens'] ?? outTokens;
+      }
       const choice = (chunk['choices'] as Record<string, unknown>[])?.[0];
       if (!choice) continue;
       const delta = (choice['delta'] ?? {}) as Record<string, unknown>;
@@ -604,7 +642,7 @@ async function buildTier2AnthropicStream(openaiStream: ReadableStream<Uint8Array
         enq(sse('content_block_stop', { type: 'content_block_stop', index: 0 }));
       }
 
-      enq(sse('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: outTokens } }));
+      enq(sse('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { input_tokens: inTokens, output_tokens: outTokens } }));
       enq(sse('message_stop', { type: 'message_stop' }));
       ctrl.close();
     },

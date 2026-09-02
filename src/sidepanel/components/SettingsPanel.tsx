@@ -8,7 +8,13 @@ import {
 } from '@/lib/agentrouter';
 import { fetchProviderModels } from '@/lib/models';
 import type { ModelList } from '@/lib/models';
-import type { ProviderConfig } from '@/lib/types';
+import { listGrants, revoke } from '@/lib/permissions';
+import type { Grant } from '@/lib/permissions';
+import { deleteShortcut, listShortcuts, saveShortcut } from '@/lib/shortcuts';
+import type { Shortcut } from '@/lib/shortcuts';
+import { deleteTask, listTasks, setTaskEnabled } from '@/lib/scheduler';
+import type { ScheduledTask } from '@/lib/scheduler';
+import type { PlanMode, ProviderConfig } from '@/lib/types';
 
 const PROVIDER_KEYS = Object.keys(PROVIDERS);
 
@@ -122,6 +128,181 @@ function ModelSelector({
           }
         />
       )}
+    </div>
+  );
+}
+
+function grantScopeLabel(grant: Grant): string {
+  if (grant.scope === 'all_chats') return 'Always — every conversation';
+  if (grant.scope === 'session') return 'Until the browser closes';
+  return 'This conversation only';
+}
+
+// Grants, shortcuts and scheduled tasks each live in their own chrome.storage key
+// rather than in AppSettings, so this section loads them itself instead of making
+// every unrelated toggle rewrite the whole array.
+function PermissionsSection({
+  planMode,
+  onPlanModeChange,
+}: {
+  planMode: PlanMode;
+  onPlanModeChange: (mode: PlanMode) => void;
+}) {
+  const [grants, setGrants] = useState<Grant[]>([]);
+  const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
+  const [tasks, setTasks] = useState<ScheduledTask[]>([]);
+  const [newName, setNewName] = useState('');
+  const [newPrompt, setNewPrompt] = useState('');
+
+  useEffect(() => {
+    listGrants().then(setGrants);
+    listShortcuts().then(setShortcuts);
+    listTasks().then(setTasks);
+  }, []);
+
+  const onRevoke = async (grant: Grant) => {
+    await revoke(grant.domain, grant.scope);
+    setGrants(await listGrants());
+  };
+
+  const onAddShortcut = async () => {
+    if (!newName.trim() || !newPrompt.trim()) return;
+    await saveShortcut({ name: newName, prompt: newPrompt });
+    setNewName('');
+    setNewPrompt('');
+    setShortcuts(await listShortcuts());
+  };
+
+  const onDeleteShortcut = async (id: string) => {
+    await deleteShortcut(id);
+    setShortcuts(await listShortcuts());
+  };
+
+  const onToggleTask = async (id: string, enabled: boolean) => {
+    await setTaskEnabled(id, enabled);
+    setTasks(await listTasks());
+  };
+
+  const onDeleteTask = async (id: string) => {
+    await deleteTask(id);
+    setTasks(await listTasks());
+  };
+
+  return (
+    <div className="settings-section">
+      <div className="settings-label">Permissions &amp; automation</div>
+      <div className="settings-group">
+        <div className="field">
+          <label>Plan mode</label>
+          <select
+            aria-label="Plan mode"
+            value={planMode}
+            onChange={e => onPlanModeChange(e.target.value as PlanMode)}
+          >
+            <option value="ask">Ask before acting on a new site</option>
+            <option value="skip_all_permission_checks">Skip all permission checks</option>
+            <option value="follow_a_plan">Follow an approved plan</option>
+          </select>
+          <span className="toggle-hint">Applies on top of the approval setting above — permission checks only run while approvals are on.</span>
+        </div>
+
+        <div className="toggle-row">
+          <label>
+            Granted sites
+            <span className="toggle-hint">Sites you allowed the agent to act on. Subdomains are granted separately.</span>
+          </label>
+        </div>
+        {grants.length === 0 && <span className="toggle-hint">No sites granted yet.</span>}
+        {grants.map(grant => (
+          <div className="toggle-row" key={`${grant.domain}:${grant.scope}:${grant.conversationId ?? ''}`}>
+            <label>
+              {grant.domain}
+              <span className="toggle-hint">{grantScopeLabel(grant)}</span>
+            </label>
+            <button
+              className="recording-delete-btn"
+              aria-label={`Revoke access for ${grant.domain}`}
+              onClick={() => onRevoke(grant)}
+            >
+              Revoke
+            </button>
+          </div>
+        ))}
+
+        <div className="toggle-row">
+          <label>
+            Saved shortcuts
+            <span className="toggle-hint">Reusable prompts — they show up in the / menu.</span>
+          </label>
+        </div>
+        {shortcuts.length === 0 && <span className="toggle-hint">No saved shortcuts yet.</span>}
+        {shortcuts.map(shortcut => (
+          <div className="toggle-row" key={shortcut.id}>
+            <label>
+              {shortcut.name}
+              <span className="toggle-hint">{shortcut.category ? `${shortcut.category} · ` : ''}{shortcut.prompt}</span>
+            </label>
+            <button
+              className="recording-delete-btn"
+              aria-label={`Delete shortcut ${shortcut.name}`}
+              onClick={() => onDeleteShortcut(shortcut.id)}
+            >
+              Delete
+            </button>
+          </div>
+        ))}
+        <div className="field">
+          <label>New shortcut</label>
+          <input
+            type="text"
+            aria-label="Shortcut name"
+            value={newName}
+            onChange={e => setNewName(e.target.value)}
+            placeholder="Name (e.g. Summarize page)"
+          />
+          <textarea
+            aria-label="Shortcut prompt"
+            value={newPrompt}
+            onChange={e => setNewPrompt(e.target.value)}
+            placeholder="Prompt to run…"
+          />
+          <div className="provider-onboarding-actions">
+            <button type="button" onClick={onAddShortcut}>Add shortcut</button>
+          </div>
+        </div>
+
+        <div className="toggle-row">
+          <label>
+            Scheduled tasks
+            <span className="toggle-hint">Ask the agent to schedule a task and it appears here.</span>
+          </label>
+        </div>
+        {tasks.length === 0 && <span className="toggle-hint">No scheduled tasks yet.</span>}
+        {tasks.map(task => (
+          <div className="toggle-row" key={task.id}>
+            <label>
+              {task.name}
+              <span className="toggle-hint">{task.cadence} · next {new Date(task.nextRunAt).toLocaleString()}</span>
+            </label>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                aria-label={`Enable ${task.name}`}
+                checked={task.enabled}
+                onChange={e => onToggleTask(task.id, e.target.checked)}
+              />
+              <span className="toggle-slider" />
+            </label>
+            <button
+              className="recording-delete-btn"
+              aria-label={`Delete task ${task.name}`}
+              onClick={() => onDeleteTask(task.id)}
+            >
+              Delete
+            </button>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -465,6 +646,8 @@ export function SettingsPanel() {
           )}
         </div>
       </div>
+
+      <PermissionsSection planMode={settings.planMode} onPlanModeChange={mode => set({ planMode: mode })} />
 
       <div className="settings-section">
         <div className="settings-label">Appearance</div>

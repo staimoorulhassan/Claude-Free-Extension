@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useStore } from '../store';
 import type { ToolUseBlock } from '@/lib/types';
+import type { PermissionDecision } from '@/lib/permissions';
 
 function describeBlock(block: ToolUseBlock): string {
   if (block.name !== 'computer') return `${block.name}(${JSON.stringify(block.input)})`;
@@ -41,6 +42,7 @@ function actionIcon(block: ToolUseBlock): string {
 export function ApprovalCard() {
   const pendingApproval = useStore(s => s.pendingApproval);
   const approvePending = useStore(s => s.approvePending);
+  const approvePendingWithScope = useStore(s => s.approvePendingWithScope);
   const rejectPending = useStore(s => s.rejectPending);
   const [correction, setCorrection] = useState('');
 
@@ -51,6 +53,17 @@ export function ApprovalCard() {
     setCorrection('');
     approvePending(text || undefined);
   };
+
+  // B4: approving with a scope also writes a grant, so later rounds on the same
+  // domain stop asking. Hidden while a correction is typed — "do this instead" and
+  // "always allow this" would be contradictory instructions.
+  const handleScope = (scope: PermissionDecision) => {
+    setCorrection('');
+    approvePendingWithScope(scope);
+  };
+
+  const domain = pendingApproval.domain;
+  const showScopes = Boolean(domain) && !correction.trim();
 
   const handleReject = () => {
     setCorrection('');
@@ -86,6 +99,15 @@ export function ApprovalCard() {
         onKeyDown={handleKeyDown}
         rows={2}
       />
+
+      {showScopes && (
+        <div className="approval-scopes">
+          <span className="approval-scopes-label">Allow {domain} without asking:</span>
+          <button className="approval-scope-btn" onClick={() => handleScope('allow_site')}>This chat</button>
+          <button className="approval-scope-btn" onClick={() => handleScope('session_only')}>This session</button>
+          <button className="approval-scope-btn" onClick={() => handleScope('allow_all_chats')}>Always</button>
+        </div>
+      )}
 
       <div className="approval-buttons">
         <button className="approval-btn approval-btn--reject" onClick={handleReject}>

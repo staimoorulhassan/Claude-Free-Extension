@@ -15,9 +15,8 @@
  * commands to whichever extension is connected, then returns the reply.
  */
 
-import type { ComputerAction, ComputerToolResult } from './lib/computer-use';
-import type { AppSettings } from './lib/types';
-import { DEFAULT_SETTINGS } from './lib/types';
+import type { BridgeCommand, BridgeExecutor } from './lib/bridgeProtocol';
+import { describeError, handleBridgeCommand, isBridgeCommand } from './lib/bridgeProtocol';
 
 export const BRIDGE_HOST = '127.0.0.1';
 export const BRIDGE_PORT = 8472;
@@ -26,14 +25,7 @@ const BRIDGE_URL = `ws://${BRIDGE_HOST}:${BRIDGE_PORT}/extension`;
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
 
-type Executor = (action: ComputerAction) => Promise<ComputerToolResult[]>;
-
-interface BridgeCommand {
-  t: 'cmd';
-  id: string;
-  kind: 'execute' | 'config' | 'ping';
-  action?: ComputerAction;
-}
+type Executor = BridgeExecutor;
 
 let socket: WebSocket | null = null;
 let executor: Executor | null = null;
@@ -43,29 +35,6 @@ let stopped = false;
 let connectedAt: number | null = null;
 let commandsHandled = 0;
 let lastError: string | null = null;
-
-/** Snapshot of the extension's own model config, with secrets stripped. */
-async function readSafeConfig(): Promise<Record<string, unknown>> {
-  const { settings } = await chrome.storage.local.get('settings');
-  const s = (settings as AppSettings | undefined) ?? DEFAULT_SETTINGS;
-  return {
-    provider: s.provider?.provider ?? 'unknown',
-    baseUrl: s.provider?.baseURL ?? null,
-    defaultModel: s.provider?.defaultModel ?? 'unknown',
-    hasApiKey: Boolean(s.provider?.apiKey),
-    computerUseEnabled: s.computerUseEnabled ?? false,
-    requireApproval: s.requireApproval ?? true,
-    bossMode: s.bossMode ?? false,
-    useSteel: s.useSteel ?? false,
-    steel: s.useSteel
-      ? {
-          hasApiKey: Boolean(s.steel?.apiKey),
-          solveCaptcha: s.steel?.solveCaptcha ?? false,
-          region: s.steel?.region ?? null,
-        }
-      : null,
-  };
-}
 
 function send(payload: unknown): void {
   if (socket && socket.readyState === WebSocket.OPEN) {
@@ -78,54 +47,13 @@ function send(payload: unknown): void {
 }
 
 async function onCommand(cmd: BridgeCommand): Promise<void> {
-  if (cmd.kind === 'ping') {
-    send({ t: 'res', id: cmd.id, ok: true, result: { pong: true } });
-    return;
-  }
-
-  if (cmd.kind === 'config') {
-    try {
-      send({ t: 'res', id: cmd.id, ok: true, result: await readSafeConfig() });
-    } catch (e) {
-      send({ t: 'res', id: cmd.id, ok: false, error: describe(e) });
-    }
-    return;
-  }
-
-  if (cmd.kind === 'execute') {
-    if (!executor) {
-      send({ t: 'res', id: cmd.id, ok: false, error: 'Extension executor not ready' });
-      return;
-    }
-    if (!cmd.action || typeof cmd.action.action !== 'string') {
-      send({ t: 'res', id: cmd.id, ok: false, error: 'Missing or invalid "action" field' });
-      return;
-    }
-    const startedAt = Date.now();
-    try {
-      const result = await executor(cmd.action);
+  await handleBridgeCommand(cmd, {
+    executor,
+    send,
+    onHandled: () => {
       commandsHandled++;
-      send({ t: 'res', id: cmd.id, ok: true, result, durationMs: Date.now() - startedAt });
-    } catch (e) {
-      commandsHandled++;
-      send({
-        t: 'res',
-        id: cmd.id,
-        ok: false,
-        error: describe(e),
-        durationMs: Date.now() - startedAt,
-      });
-    }
-    return;
-  }
-
-  send({ t: 'res', id: cmd.id, ok: false, error: `Unknown command kind: ${String(cmd.kind)}` });
-}
-
-function describe(e: unknown): string {
-  if (e instanceof Error) return e.message || e.name;
-  const s = String(e);
-  return s === '[object Object]' ? JSON.stringify(e) : s;
+    },
+  });
 }
 
 function scheduleReconnect(): void {
@@ -148,7 +76,7 @@ function connect(): void {
   try {
     ws = new WebSocket(BRIDGE_URL);
   } catch (e) {
-    lastError = describe(e);
+    lastError = describeError(e);
     scheduleReconnect();
     return;
   }
@@ -164,15 +92,16 @@ function connect(): void {
   };
 
   ws.onmessage = (event: MessageEvent) => {
-    let cmd: BridgeCommand;
+    let parsed: unknown;
     try {
-      cmd = JSON.parse(typeof event.data === 'string' ? event.data : '') as BridgeCommand;
+      parsed = JSON.parse(typeof event.data === 'string' ? event.data : '');
     } catch {
       return;
     }
-    if (!cmd || cmd.t !== 'cmd' || typeof cmd.id !== 'string') return;
+    if (!isBridgeCommand(parsed)) return;
+    const cmd = parsed;
     onCommand(cmd).catch((e: unknown) => {
-      send({ t: 'res', id: cmd.id, ok: false, error: describe(e) });
+      send({ t: 'res', id: cmd.id, ok: false, error: describeError(e) });
     });
   };
 

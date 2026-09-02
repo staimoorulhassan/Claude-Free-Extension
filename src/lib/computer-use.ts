@@ -3,53 +3,14 @@
  * which uses CDP (chrome.debugger) for trusted input events.
  */
 
-export interface ComputerAction {
-  action: string;
-  coordinate?: [number, number];
-  start_coordinate?: [number, number];
-  text?: string;
-  url?: string;
-  ref_id?: string;
-  filter?: string;
-  direction?: 'up' | 'down' | 'left' | 'right';
-  num_clicks?: number;
-  duration?: number;
-  // ── spec 001-claude-free-extension additions (contracts/tools.md) ──────────
-  selector?: string;          // type_text: ref_id-style selector for the target element
-  submit?: boolean;           // type_text: press Enter after typing
-  include_vision?: boolean;   // read_page_state: also return a base64 screenshot
-  script?: string;            // execute_js: JS source to run in the page (MAIN world)
-  op?: 'open' | 'switch' | 'close' | 'group_status'; // manage_tabs
-  tab_id?: number;            // manage_tabs
-  prompt?: string;            // ask_user
-  requires_manual_action?: boolean; // ask_user
-  // ── Agent intelligence additions ───────────────────────────────────────────
-  query?: string;             // web_search: search query; find: natural-language element query
-  domain?: string;            // discover_site: site to analyze without navigating
-  max_chars?: number;         // web_fetch / get_page_text: output cap
-  // ── Batch ad-uploading additions (spec 001-claude-free-extension FR-021) ───
-  field_values?: Record<string, string>;  // fill_form_batch: { fieldKey: valueToFill }
-  media_files?: string[];                 // upload_media: list of data URLs or file paths
-  form_fields?: Array<{                   // collect_all_fields: requested field metadata
-    name: string;
-    label: string;
-    type: string;
-    selector: string;
-    required: boolean;
-  }>;
-  validation_rules?: Array<{              // validate_form: rules for the AI to check
-    field_name: string;
-    rule: 'not_empty' | 'email' | 'number' | 'min_length';
-    param?: number;
-  }>;
-  prefill_data?: Record<string, string>; // prefilled form values from extension storage
-}
+/**
+ * `ComputerAction` / `ComputerToolResult` live in `types.ts` (single source of truth,
+ * spec 002-official-parity D12) and are re-exported here so the historical
+ * `from './computer-use'` import sites keep working.
+ */
+export type { ComputerAction, ComputerToolResult } from './types';
 
-export interface ComputerToolResult {
-  type: 'text' | 'image';
-  text?: string;
-  source?: { type: 'base64'; media_type: string; data: string };
-}
+import type { ComputerAction, ComputerToolResult } from './types';
 
 export interface FormFieldInfo {
   name: string;
@@ -122,6 +83,9 @@ export const COMPUTER_TOOL = {
           // ── Batch ad-uploading actions (FR-021) ───────────────────────────
           'collect_all_fields', 'fill_form_batch', 'upload_media',
           'validate_form', 'auto_submit',
+          // ── spec 002-official-parity (FR-040, FR-068, FR-033) ─────────────
+          'read_console_messages', 'read_network_requests', 'list_tabs',
+          'update_plan',
         ],
         description: 'Action to perform.',
       },
@@ -230,6 +194,48 @@ export const COMPUTER_TOOL = {
       prefill_data: {
         type: 'object',
         description: 'Prefilled form values stored in extension storage, merged with field_values (action="fill_form_batch").',
+      },
+      target_tab_id: {
+        type: 'integer',
+        description: 'Run this action on this tab id (from action="list_tabs"/"tabs_context"). Falls back to the focused tab if the id is stale or outside the Claude Free group — the tabContext in the result tells you which tab actually ran.',
+      },
+      target_window_id: {
+        type: 'integer',
+        description: "Run this action in this window's active tab. Ignored when target_tab_id is given.",
+      },
+      depth: {
+        type: 'integer',
+        description: 'read_page/read_page_state: max nesting depth of included nodes (default 15). Lower it on huge pages to cut tokens.',
+      },
+      onlyErrors: {
+        type: 'boolean',
+        description: 'read_console_messages: return only error-level entries.',
+      },
+      clear: {
+        type: 'boolean',
+        description: 'read_console_messages/read_network_requests: also clear the buffer after reading, so the next call only shows new entries.',
+      },
+      pattern: {
+        type: 'string',
+        description: 'read_console_messages: case-insensitive regex; only matching messages are returned.',
+      },
+      urlPattern: {
+        type: 'string',
+        description: 'read_network_requests: case-insensitive regex matched against the request URL.',
+      },
+      limit: {
+        type: 'integer',
+        description: 'read_console_messages/read_network_requests: max entries to return, newest first (default 50).',
+      },
+      plan_steps: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'action="update_plan": the ordered steps you intend to take, one string per step. The user sees them and approves or rejects; a rejection comes back as {"plan_rejected":true,"reason":"…"} — read the reason and revise, do not retry the same plan.',
+      },
+      plan_domains: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'action="update_plan": hostnames the plan will act on. Approving the plan grants access to exactly these for the current turn.',
       },
     },
     required: ['action'],

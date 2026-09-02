@@ -1,7 +1,9 @@
 import { useState, useRef, useCallback, useEffect, type KeyboardEvent, type ChangeEvent } from 'react';
 import { useStore } from '../store';
 import { appendTranscription, getRecognitionCtor, type RecognitionEngine } from '../voice';
-import type { ContentBlock, ImageBlock } from '@/lib/types';
+import { matchCommands, parseSlash, type SlashCommand } from '../commands';
+import { ingestFile, DEFAULT_FRAME_COUNT, type IngestKind } from '@/lib/fileIngest';
+import type { ContentBlock } from '@/lib/types';
 
 function SendIcon() {
   return (
@@ -35,45 +37,81 @@ function MicIcon() {
   );
 }
 
+type ChipKind = IngestKind | 'pending';
+
 interface Attachment {
+  id: number;
   name: string;
-  block: ContentBlock;
+  size: number;
+  kind: ChipKind;
+  blocks: ContentBlock[];
+  note?: string;
 }
 
-async function fileToImageBlock(file: File): Promise<ImageBlock> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      const base64 = result.split(',')[1] ?? '';
-      resolve({ type: 'image', source: { type: 'base64', media_type: file.type, data: base64 } });
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
+const KIND_LABEL: Record<ChipKind, string> = {
+  pending: 'reading…',
+  text: 'text',
+  pdf: 'PDF',
+  image: 'image',
+  video: 'video',
+  unsupported: 'unreadable',
+};
+
+const HISTORY_KEY = 'inputHistory';
+const HISTORY_MAX = 50;
+
+let attachmentSeq = 0;
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function MessageInput() {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [cmdIndex, setCmdIndex] = useState(0);
+  const [cmdDismissed, setCmdDismissed] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const isStreaming = useStore(s => s.isStreaming);
   const sendMessage = useStore(s => s.sendMessage);
   const stopGeneration = useStore(s => s.stopGeneration);
+  const runCommand = useStore(s => s.runCommand);
   const attachedRecordingId = useStore(s => s.attachedRecordingId);
   const recordings = useStore(s => s.recordings);
   const setAttachedRecording = useStore(s => s.setAttachedRecording);
   const setShowRecordings = useStore(s => s.setShowRecordings);
   const attachedRecording = recordings.find(r => r.id === attachedRecordingId);
 
+  const supportsVision = useStore(s => s.settings.provider.supportsVision);
+  const videoFrameCount = useStore(s => s.settings.videoFrameCount);
   const voiceInputLanguage = useStore(s => s.settings.voiceInputLanguage);
   const [listening, setListening] = useState(false);
   const [voiceHint, setVoiceHint] = useState('');
   const recognitionRef = useRef<RecognitionEngine | null>(null);
-  const textRef = useRef(text);
-  textRef.current = text;
+
+  const historyRef = useRef<string[]>([]);
+  const historyIdxRef = useRef(-1);
+  const draftRef = useRef('');
+
+  const commandMatches = matchCommands(text);
+  const cmdOpen = !isStreaming && !cmdDismissed && commandMatches.length > 0;
+  const activeIndex = Math.min(cmdIndex, commandMatches.length - 1);
+  const activeCmd = commandMatches[activeIndex];
+
+  useEffect(() => {
+    chrome.storage.local
+      .get(HISTORY_KEY)
+      .then(stored => {
+        const list = stored[HISTORY_KEY];
+        if (!Array.isArray(list)) return;
+        historyRef.current = list.filter((v): v is string => typeof v === 'string').slice(-HISTORY_MAX);
+      })
+      .catch(() => {});
+  }, []);
 
   const stopListening = useCallback(() => {
     recognitionRef.current?.stop();
@@ -130,62 +168,221 @@ export function MessageInput() {
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, []);
 
+  useEffect(() => {
+    autoResize();
+  }, [text, autoResize]);
+
   const handleChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     setText(e.target.value);
-    autoResize();
+    setCmdDismissed(false);
+    setCmdIndex(0);
   };
+
+  const recall = useCallback((value: string) => {
+    setText(value);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  }, []);
+
+  const pushHistory = useCallback((entry: string) => {
+    historyIdxRef.current = -1;
+    draftRef.current = '';
+    if (!entry) return;
+    const list = historyRef.current;
+    if (list[list.length - 1] === entry) return;
+    const next = [...list, entry].slice(-HISTORY_MAX);
+    historyRef.current = next;
+    chrome.storage.local.set({ [HISTORY_KEY]: next }).catch(() => {});
+  }, []);
 
   const send = useCallback(async () => {
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
     if (isStreaming) return;
+    if (attachments.some(a => a.kind === 'pending')) return;
 
+    const command = attachments.length === 0 ? parseSlash(trimmed) : null;
+    const unreadable = attachments.filter(a => a.kind === 'unsupported');
     const content: ContentBlock[] = [
-      ...attachments.map(a => a.block),
+      ...attachments.flatMap(a => a.blocks),
+      ...(unreadable.length > 0
+        ? [{
+            type: 'text' as const,
+            text: unreadable
+              .map(a => `Attached file ${a.name} could not be read: ${a.note ?? 'unsupported file type'}`)
+              .join('\n'),
+          }]
+        : []),
       ...(trimmed ? [{ type: 'text' as const, text: trimmed }] : []),
     ];
 
+    pushHistory(trimmed);
     setText('');
-    setAttachments([]);
-    if (textareaRef.current) { textareaRef.current.style.height = 'auto'; }
+    setCmdDismissed(true);
+    setCmdIndex(0);
 
+    if (command) {
+      await runCommand(command.name, command.args);
+      return;
+    }
+
+    setAttachments([]);
     await sendMessage(content);
-  }, [text, attachments, isStreaming, sendMessage]);
+  }, [text, attachments, isStreaming, sendMessage, runCommand, pushHistory]);
+
+  const applyCommand = useCallback(
+    (cmd: SlashCommand, submit: boolean) => {
+      setCmdDismissed(true);
+      setCmdIndex(0);
+      if (submit && !cmd.hint) {
+        pushHistory(`/${cmd.name}`);
+        setText('');
+        void runCommand(cmd.name, '');
+        return;
+      }
+      recall(`/${cmd.name} `);
+    },
+    [pushHistory, recall, runCommand]
+  );
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+
+    if (cmdOpen && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      const step = e.key === 'ArrowUp' ? -1 : 1;
+      setCmdIndex((activeIndex + step + commandMatches.length) % commandMatches.length);
+      return;
+    }
+
+    if (e.key === 'Tab' && cmdOpen && activeCmd) {
+      e.preventDefault();
+      applyCommand(activeCmd, false);
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      if (cmdOpen) {
+        e.preventDefault();
+        setCmdDismissed(true);
+        return;
+      }
+      if (historyIdxRef.current !== -1) {
+        e.preventDefault();
+        historyIdxRef.current = -1;
+        recall(draftRef.current);
+      }
+      return;
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      send();
+      if (cmdOpen && activeCmd) applyCommand(activeCmd, true);
+      else void send();
+      return;
+    }
+
+    if (e.key === 'ArrowUp') {
+      if (el.selectionStart !== el.selectionEnd) return;
+      if (el.selectionStart > 0 && el.value.lastIndexOf('\n', el.selectionStart - 1) !== -1) return;
+      const list = historyRef.current;
+      if (list.length === 0) return;
+      e.preventDefault();
+      if (historyIdxRef.current === -1) {
+        draftRef.current = el.value;
+        historyIdxRef.current = list.length;
+      }
+      historyIdxRef.current = Math.max(0, historyIdxRef.current - 1);
+      recall(list[historyIdxRef.current] ?? '');
+      return;
+    }
+
+    if (e.key === 'ArrowDown') {
+      if (historyIdxRef.current === -1) return;
+      if (el.selectionStart !== el.selectionEnd) return;
+      if (el.value.indexOf('\n', el.selectionEnd) !== -1) return;
+      e.preventDefault();
+      const list = historyRef.current;
+      const next = historyIdxRef.current + 1;
+      if (next >= list.length) {
+        historyIdxRef.current = -1;
+        recall(draftRef.current);
+        return;
+      }
+      historyIdxRef.current = next;
+      recall(list[next] ?? '');
     }
   };
 
-  const handlePaste = useCallback(async (e: React.ClipboardEvent) => {
-    const items = Array.from(e.clipboardData.items);
-    const imageItems = items.filter(item => item.type.startsWith('image/'));
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (!file) continue;
-      const block = await fileToImageBlock(file);
-      setAttachments(prev => [...prev, { name: 'pasted image', block }]);
-    }
-  }, []);
+  const addFiles = useCallback(
+    async (files: File[]) => {
+      const opts = {
+        visionSupported: supportsVision !== false,
+        maxFrames: videoFrameCount ?? DEFAULT_FRAME_COUNT,
+      };
+      for (const file of files) {
+        const id = ++attachmentSeq;
+        const name = file.name || 'pasted file';
+        setAttachments(prev => [...prev, { id, name, size: file.size, kind: 'pending', blocks: [] }]);
+        const result = await ingestFile(file, opts);
+        setAttachments(prev =>
+          prev.map(a => (a.id === id ? { ...a, kind: result.kind, blocks: result.blocks, note: result.note } : a))
+        );
+      }
+    },
+    [supportsVision, videoFrameCount]
+  );
 
-  const handleFileSelect = useCallback(async (e: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    const imageFiles = files.filter(f => f.type.startsWith('image/'));
-    for (const file of imageFiles) {
-      const block = await fileToImageBlock(file);
-      setAttachments(prev => [...prev, { name: file.name, block }]);
-    }
-    if (fileInputRef.current) fileInputRef.current.value = '';
-  }, []);
+  const handlePaste = useCallback(
+    async (e: React.ClipboardEvent) => {
+      const files = Array.from(e.clipboardData.items)
+        .filter(item => item.kind === 'file')
+        .map(item => item.getAsFile())
+        .filter((f): f is File => f !== null);
+      if (files.length > 0) await addFiles(files);
+    },
+    [addFiles]
+  );
 
-  const removeAttachment = (i: number) => setAttachments(prev => prev.filter((_, idx) => idx !== i));
+  const handleFileSelect = useCallback(
+    async (e: ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files ?? []);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      await addFiles(files);
+    },
+    [addFiles]
+  );
 
-  const canSend = (text.trim() || attachments.length > 0) && !isStreaming;
+  const removeAttachment = (id: number) => setAttachments(prev => prev.filter(a => a.id !== id));
+
+  const canSend =
+    (text.trim() || attachments.length > 0) && !isStreaming && !attachments.some(a => a.kind === 'pending');
 
   return (
     <div className="input-area">
+      {cmdOpen && (
+        <ul className="slash-popover" id="slash-popover" role="listbox" aria-label="Slash commands">
+          {commandMatches.map((cmd, i) => (
+            <li
+              key={cmd.name}
+              id={`slash-cmd-${cmd.name}`}
+              role="option"
+              aria-selected={i === activeIndex}
+              className={`slash-popover-item${i === activeIndex ? ' slash-popover-item--active' : ''}`}
+              onMouseEnter={() => setCmdIndex(i)}
+              onMouseDown={e => { e.preventDefault(); applyCommand(cmd, true); }}
+            >
+              <span className="slash-popover-name">/{cmd.name}</span>
+              {cmd.hint && <span className="slash-popover-hint">{cmd.hint}</span>}
+              <span className="slash-popover-desc">{cmd.description}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       {(attachments.length > 0 || attachedRecording) && (
         <div className="input-attachments">
           {attachedRecording && (
@@ -194,10 +391,19 @@ export function MessageInput() {
               <button onClick={e => { e.stopPropagation(); setAttachedRecording(null); }} title="Detach">×</button>
             </div>
           )}
-          {attachments.map((a, i) => (
-            <div key={i} className="attachment-chip">
-              {a.name}
-              <button onClick={() => removeAttachment(i)} title="Remove">×</button>
+          {attachments.map(a => (
+            <div
+              key={a.id}
+              className={`attachment-chip${a.kind === 'unsupported' ? ' attachment-chip--warning' : ''}${a.kind === 'pending' ? ' attachment-chip--pending' : ''}`}
+              title={a.note ?? `${KIND_LABEL[a.kind]} · ${formatSize(a.size)}`}
+            >
+              {a.kind === 'pending' && <span className="spinner attachment-chip-spinner" aria-hidden />}
+              {a.kind === 'unsupported' && <span aria-hidden>⚠</span>}
+              <span className="attachment-chip-name">{a.name}</span>
+              <span className="attachment-chip-kind">
+                {a.kind === 'pending' ? KIND_LABEL.pending : `${KIND_LABEL[a.kind]} · ${formatSize(a.size)}`}
+              </span>
+              <button onClick={() => removeAttachment(a.id)} title="Remove" aria-label={`Remove ${a.name}`}>×</button>
             </div>
           ))}
         </div>
@@ -208,11 +414,13 @@ export function MessageInput() {
           id="a11y-composer"
           className="input-textarea"
           aria-label="Message"
+          aria-controls={cmdOpen ? 'slash-popover' : undefined}
+          aria-activedescendant={cmdOpen && activeCmd ? `slash-cmd-${activeCmd.name}` : undefined}
           value={text}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder="Message…"
+          placeholder="Message…  (/ for commands)"
           rows={1}
           disabled={isStreaming}
         />
@@ -227,7 +435,7 @@ export function MessageInput() {
           >
             <MicIcon />
           </button>
-          <button className="attach-btn" onClick={() => fileInputRef.current?.click()} title="Attach image" aria-label="Attach image">
+          <button className="attach-btn" onClick={() => fileInputRef.current?.click()} title="Attach file" aria-label="Attach file">
             <PaperclipIcon />
           </button>
           {isStreaming ? (
@@ -242,7 +450,7 @@ export function MessageInput() {
         </div>
       </div>
       {voiceHint && <div className="voice-hint" role="status">{voiceHint}</div>}
-      <input ref={fileInputRef} type="file" accept="image/*" multiple hidden onChange={handleFileSelect} />
+      <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileSelect} />
     </div>
   );
 }

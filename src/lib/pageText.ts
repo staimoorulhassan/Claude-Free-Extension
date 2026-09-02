@@ -31,13 +31,13 @@ export const injectedGetPageText = function (): InjectedPageText {
  * Uses __generateAccessibilityTree (MAIN world, injected by accessibility-tree.js)
  * and fuzzy-matches tokens of the query against accessible names.
  */
-export const injectedFind = function (query: string): { error?: string; matches: string[] } {
+export const injectedFind = function (query: string, depth = 15): { error?: string; matches: string[] } {
   const win = window as unknown as Record<string, unknown>;
   const fn = win.__generateAccessibilityTree as ((filter: string, depth: number, cap: number, _r?: unknown) => { pageContent?: string } | undefined) | undefined;
   if (typeof fn !== 'function') {
     return { error: 'Accessibility tree not ready.', matches: [] };
   }
-  const tree = fn('interactive', 15, 50000, undefined);
+  const tree = fn('interactive', depth, 50000, undefined);
   const pageContent = tree?.pageContent ?? '';
   const lines = pageContent.split('\n');
 

@@ -20,7 +20,7 @@ import { todoTools } from "./tools/todo.js";
 import { browserTools } from "./tools/browser.js";
 
 const SERVER_NAME = "freebuff-mcp-server";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 
 function createServer(): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });

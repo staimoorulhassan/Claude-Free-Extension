@@ -6,7 +6,7 @@
 import {
   createOrJoinGroup, setGroupState, getGroupId, forgetGroup, ensureExtensionGroup,
   getExtensionGroupId, isExtensionGroupId, isExtensionTrackedGroup,
-  isTabInExtensionGroup, clearExtensionGroup, restoreExtensionGroup,
+  isTabInExtensionGroup, clearExtensionGroup, restoreExtensionGroup, ensureMcpGroup,
 } from './lib/tabGroups';
 import {
   newJournal, writeJournal, readJournal, completeJournal, abortJournal,
@@ -17,8 +17,17 @@ import {
   searchWeb, discoverSite, formatDiscoveredSite, summarizeDiscoveredSite,
   fetchPageAsText, fetchSitemapUrls,
 } from './lib/webResearch';
-import type { ExecutionJournal, AppSettings } from './lib/types';
+import type { ExecutionJournal, AppSettings, ComputerAction, ComputerToolResult } from './lib/types';
+import { getEffectiveTabId, buildTabContext } from './lib/tabContext';
+import { captureBudgeted, toChromeQuality, MIN_USABLE_BASE64_CHARS } from './lib/screenshot';
+import type { BudgetedCapture } from './lib/screenshot';
 import { startMcpBridge, stopMcpBridge, getMcpBridgeStatus } from './mcpBridge';
+import { startNativeBridge, stopNativeBridge, getNativeBridgeStatus } from './lib/nativeBridge';
+import { describeError } from './lib/bridgeProtocol';
+import { alarmName, taskIdFromAlarm, listTasks, getTask, advanceTask, logRun } from './lib/scheduler';
+import type { ScheduledTask } from './lib/scheduler';
+import { listShortcuts, resolveShortcut } from './lib/shortcuts';
+import { dispatchPrompt } from './lib/promptDispatch';
 
 // ── Offscreen keepalive lifecycle (T033/T034) ────────────────────────────────────
 // Created lazily on the first active task, closed once no journal is in_progress —
@@ -165,15 +174,32 @@ function notifyConfinement(mode: 'hide' | 'close' | 'unlock'): void {
   chrome.runtime.sendMessage({ type: 'CONFINEMENT_CHANGED', mode }).catch(() => {});
 }
 
+/** True when the tab sits in any group the extension tracks — its own per-window
+ * group, a task group, or the separate `Claude (MCP)` group (B7). */
+async function isTabInTrackedGroup(tabId: number): Promise<boolean> {
+  if (await isTabInExtensionGroup(tabId)) return true;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return typeof tab.groupId === 'number' && tab.groupId >= 0 && isExtensionTrackedGroup(tab.groupId);
+  } catch {
+    return false;
+  }
+}
+
 /** Re-checks the active tab against the extension group and hides the extension
- * when the user stepped outside it (or unlocks when they came back). */
-async function evaluateConfinement(): Promise<void> {
+ * when the user stepped outside it (or unlocks when they came back). Scoped to
+ * `windowId` when the event that triggered it carried one — querying
+ * `lastFocusedWindow` for a non-focused window's event closed the panel on the
+ * wrong window (D2/G3). */
+async function evaluateConfinement(windowId?: number): Promise<void> {
   if (!groupConfinementEnabled) return;
   const groupId = getExtensionGroupId();
   if (groupId === undefined) return; // no group yet — nothing to confine against
-  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const [active] = await chrome.tabs.query(
+    windowId === undefined ? { active: true, lastFocusedWindow: true } : { active: true, windowId },
+  );
   if (!active?.id) return;
-  const inside = await isTabInExtensionGroup(active.id);
+  const inside = await isTabInTrackedGroup(active.id);
   if (!inside && !confinementLocked) {
     confinementLocked = true;
     await closeSidePanel();
@@ -193,10 +219,10 @@ function confinementClose(): void {
   closeSidePanel();
 }
 
-chrome.tabs.onActivated.addListener(() => { evaluateConfinement().catch(() => {}); });
+chrome.tabs.onActivated.addListener((activeInfo) => { evaluateConfinement(activeInfo.windowId).catch(() => {}); });
 // Tab dragged out of the group / ungrouped while active — re-check.
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
-  if (changeInfo.groupId !== undefined) evaluateConfinement().catch(() => {});
+chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  if (changeInfo.groupId !== undefined) evaluateConfinement(tab.windowId).catch(() => {});
 });
 chrome.tabGroups.onRemoved.addListener((removedGroup) => {
   if (!groupConfinementEnabled) return;
@@ -446,6 +472,42 @@ function drainErrors(tabId: number): { consoleErrors: ConsoleErrorEntry[]; netwo
   return { consoleErrors, networkErrors };
 }
 
+/**
+ * Non-destructive read of the same buffers (A6/FR-040). Filters apply to a copy,
+ * so polling for a specific error never consumes the backlog the way drainErrors
+ * does for read_page_state — the caller clears explicitly instead.
+ */
+function peekErrors(
+  tabId: number,
+  opts: { limit?: number; pattern?: string; onlyErrors?: boolean; urlPattern?: string } = {},
+): { consoleErrors: ConsoleErrorEntry[]; networkErrors: NetworkErrorEntry[] } {
+  const limit = Math.max(1, opts.limit ?? 50);
+  let consoleErrors = consoleErrorsByTab.get(tabId) ?? [];
+  let networkErrors = networkErrorsByTab.get(tabId) ?? [];
+  if (opts.onlyErrors) {
+    consoleErrors = consoleErrors.filter(e => e.level === 'error');
+    networkErrors = networkErrors.filter(e => e.status === 0 || e.status >= 400);
+  }
+  const textPattern = opts.pattern ? compilePattern(opts.pattern) : null;
+  if (textPattern) consoleErrors = consoleErrors.filter(e => textPattern.test(e.text));
+  const urlPattern = opts.urlPattern ? compilePattern(opts.urlPattern) : null;
+  if (urlPattern) networkErrors = networkErrors.filter(e => urlPattern.test(e.url));
+  return { consoleErrors: consoleErrors.slice(-limit), networkErrors: networkErrors.slice(-limit) };
+}
+
+/** `null` for an unparseable pattern — the action branch rejects it up front, so
+ * a typo'd regex is an actionable error and never a silently unfiltered list. */
+function compilePattern(pattern: string): RegExp | null {
+  try { return new RegExp(pattern, 'i'); } catch { return null; }
+}
+
+/** CDP hands timestamps over as epoch ms; a garbage value must not throw here. */
+function isoStamp(timestamp: number): string {
+  return Number.isFinite(timestamp) && timestamp > 0 && timestamp < 8.64e15
+    ? new Date(timestamp).toISOString()
+    : 'unknown';
+}
+
 // ── DOM settlement wait (T013) ───────────────────────────────────────────────────
 // Replaces fixed setTimeout()s after click/type/navigate with an actual
 // MutationObserver-based DOM-quiet check (bounded by a timeout so a page that
@@ -539,43 +601,8 @@ const KEY_MAP: Record<string, KeyInfo> = {
 };
 
   // ── Computer use action types ─────────────────────────────────────────────────
-
-interface ComputerAction {
-  action: string;
-  coordinate?: [number, number];
-  start_coordinate?: [number, number];
-  text?: string;
-  url?: string;
-  ref_id?: string;
-  filter?: string;
-  direction?: string;
-  num_clicks?: number;
-  duration?: number;
-  // ── spec 001-claude-free-extension additions ────────────────────────────────
-  selector?: string;
-  submit?: boolean;
-  include_vision?: boolean;
-  script?: string;
-  op?: 'open' | 'switch' | 'close' | 'group_status';
-  tab_id?: number;
-  prompt?: string;
-  requires_manual_action?: boolean;
-  // ── Agent intelligence additions ───────────────────────────────────────────
-  query?: string;
-  domain?: string;
-  max_chars?: number;
-  // ── Batch ad-uploading additions ──────────────────────────────────────────
-  field_values?: Record<string, string>;
-  media_files?: string[];
-  validation_rules?: Array<{ field_name: string; rule: string; param?: number }>;
-  prefill_data?: Record<string, string>;
-}
-
-interface ComputerToolResult {
-  type: 'text' | 'image';
-  text?: string;
-  source?: { type: 'base64'; media_type: string; data: string };
-}
+// ComputerAction / ComputerToolResult are imported from ./lib/types — the local
+// duplicates that used to live here drifted from the canonical declarations (D12).
 
 // ── Research actions (no tab needed) ─────────────────────────────────────────
 // web_search / web_fetch / discover_site / sitemap_urls run in the service worker
@@ -638,52 +665,312 @@ async function handleResearchAction(action: ComputerAction): Promise<ComputerToo
   }
 }
 
+// ── Saved-prompt actions (no tab needed) ─────────────────────────────────────
+// FR-049: an MCP client can see the user's saved prompts and ask for one to run.
+// Running it means handing the prompt to the side panel's agent loop — the service
+// worker has no loop of its own — so this returns "queued"/"started", not an answer.
+
+const SHORTCUT_ACTIONS = new Set(['list_shortcuts', 'run_shortcut']);
+
+async function handleShortcutAction(action: ComputerAction): Promise<ComputerToolResult[]> {
+  const shortcuts = await listShortcuts();
+
+  if (action.action === 'list_shortcuts') {
+    const list = shortcuts.map(s => ({ id: s.id, name: s.name, category: s.category ?? null, prompt: s.prompt }));
+    return [{ type: 'text', text: JSON.stringify({ shortcuts: list, count: list.length }, null, 2) }];
+  }
+
+  const wanted = (action.name ?? action.shortcut_id ?? '').trim();
+  if (!wanted) {
+    return [{ type: 'text', text: 'Error: name or shortcut_id required for run_shortcut. Call list_shortcuts first.' }];
+  }
+  const shortcut = shortcuts.find(s => s.id === wanted) ?? resolveShortcut(shortcuts, wanted);
+  if (!shortcut) {
+    const names = shortcuts.map(s => s.name).join(', ') || '(none saved)';
+    return [{ type: 'text', text: `Error: no saved prompt matches "${wanted}". Available: ${names}` }];
+  }
+
+  const outcome = await dispatchPrompt({ prompt: shortcut.prompt, source: 'shortcut', label: shortcut.name });
+  return [{ type: 'text', text: JSON.stringify({
+    ran: shortcut.name,
+    status: outcome,
+    note: outcome === 'delivered'
+      ? 'The side panel is running it now; its answer appears there, not here.'
+      : 'No side panel was free to take it — it runs the next time one opens.',
+  }) }];
+}
+
+// ── Visual indicator gating (A4) ──────────────────────────────────────────────
+// The glow border, stop button and phantom cursor live in the page's DOM, so they
+// land in every screenshot and can sit on top of a click target. Hide them 50 ms
+// before a pixel-affecting action and restore them ~100 ms after (FR-013/FR-014),
+// keyed on a sequence number so a later hide is never undone by an earlier
+// action's restore. Research actions never touch a page, so they never gate.
+
+const PIXEL_AFFECTING_ACTIONS = new Set([
+  'screenshot', 'read_page_state',
+  'left_click', 'right_click', 'double_click', 'middle_click', 'click_element',
+  'left_click_drag', 'key',
+]);
+
+let indicatorHideSeq = 0;
+
+async function hideIndicatorForAction(tabId: number): Promise<number> {
+  const seq = ++indicatorHideSeq;
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'HIDE_FOR_TOOL_USE' });
+  } catch { /* no content script on this tab — nothing to hide */ }
+  await new Promise(r => setTimeout(r, 50));
+  return seq;
+}
+
+function restoreIndicatorAfterAction(tabId: number, seq: number): void {
+  setTimeout(() => {
+    if (seq !== indicatorHideSeq) return; // a newer action hid it again — leave it hidden
+    chrome.tabs.sendMessage(tabId, { type: 'SHOW_AFTER_TOOL_USE' }).catch(() => {});
+  }, 100);
+}
+
+// ── File upload (B5 / FR-041) ─────────────────────────────────────────────────
+// CDP's DOM.setFileInputFiles is the primary path: it hands the input real files
+// without ever opening the native picker. It only takes absolute local paths, so
+// data:/blob:/http entries keep the in-page DataTransfer path, which also covers
+// the case where the debugger can't attach at all (risk R6).
+
+const UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
+
+/** A8 upload taxonomy — a code the caller can branch on, plus actionable prose. */
+interface UploadFailure {
+  error: 'no_file_input' | 'file_too_large' | 'unsupported_type' | 'cdp_unavailable';
+  message: string;
+}
+
+/** Marks the target file input with a temp attribute so CDP's Runtime.evaluate
+ * resolves the very same element, and reports what that input accepts. */
+async function tagFileInput(
+  tabId: number,
+  attr: string,
+  refId?: string,
+  selector?: string,
+): Promise<{ accept: string; multiple: boolean } | UploadFailure> {
+  const res = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN' as chrome.scripting.ExecutionWorld,
+    func: (a: string, ref: string, sel: string) => {
+      const map = (window as unknown as Record<string, unknown>).__claudeElementMap as Record<string, WeakRef<Element>> | undefined;
+      const el = ref ? (map?.[ref]?.deref() ?? null) : sel ? document.querySelector(sel) : document.querySelector('input[type="file"]');
+      if (!el) return { missing: true, tag: '' };
+      const input = el as HTMLInputElement;
+      if (input.tagName !== 'INPUT' || input.type !== 'file') {
+        return { missing: false, tag: `<${el.tagName.toLowerCase()} type="${input.type ?? ''}">` };
+      }
+      input.setAttribute(a, '1');
+      return { ok: true, accept: input.accept ?? '', multiple: input.multiple === true };
+    },
+    args: [attr, refId ?? '', selector ?? ''],
+  });
+  const r = res[0]?.result as { ok?: boolean; missing?: boolean; tag?: string; accept?: string; multiple?: boolean } | null;
+  if (!r) return { error: 'no_file_input', message: NO_INJECTION_RESULT };
+  if (!r.ok) {
+    return {
+      error: 'no_file_input',
+      message: r.missing
+        ? 'No file input found. Call read_page first and pass ref_id (or selector) for the upload control — do not click the input, that opens the native picker.'
+        : `Element is not a file input. Found: ${r.tag}`,
+    };
+  }
+  return { accept: r.accept ?? '', multiple: r.multiple === true };
+}
+
+function untagFileInput(tabId: number, attr: string): void {
+  chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN' as chrome.scripting.ExecutionWorld,
+    func: (a: string) => { document.querySelector(`[${a}="1"]`)?.removeAttribute(a); },
+    args: [attr],
+  }).catch(() => { /* tab navigated — the attribute went with it */ });
+}
+
+/** Primary path: resolve the tagged input to a CDP objectId and set its files
+ * directly. No native picker, no synthetic events needed. */
+async function setFileInputFilesViaCdp(tabId: number, attr: string, paths: string[]): Promise<UploadFailure | null> {
+  try {
+    const evaluated = await cdp(tabId, 'Runtime.evaluate', {
+      expression: `document.querySelector('[${attr}="1"]')`,
+      returnByValue: false,
+    }) as { result?: { objectId?: string } } | undefined;
+    const objectId = evaluated?.result?.objectId;
+    if (!objectId) return { error: 'cdp_unavailable', message: 'Could not resolve the file input over CDP — the page may have navigated mid-upload.' };
+    await cdp(tabId, 'DOM.enable');
+    try {
+      await cdp(tabId, 'DOM.setFileInputFiles', { files: paths, objectId });
+    } finally {
+      await cdp(tabId, 'DOM.disable').catch(() => { /* session already gone */ });
+    }
+    return null;
+  } catch (e) {
+    return { error: 'cdp_unavailable', message: `CDP upload failed — ${(e as Error).message}. Absolute local paths are required for this path; send data URLs to use the in-page fallback.` };
+  }
+}
+
+/** Fallback path (FR-041): build File objects inside the page and assign them via
+ * DataTransfer. The only option for data:/blob: entries, which the path-based CDP
+ * API cannot take, and the safety net when the debugger is unavailable. */
+async function uploadViaDataTransfer(
+  tabId: number,
+  attr: string,
+  urls: string[],
+  accept: string,
+): Promise<{ ok: true; count: number; fileInput: string } | UploadFailure> {
+  const res = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN' as chrome.scripting.ExecutionWorld,
+    func: async (a: string, dataUrls: string[], acceptAttr: string, cap: number) => {
+      const input = document.querySelector(`[${a}="1"]`) as HTMLInputElement | null;
+      if (!input) return { error: 'no_file_input', message: 'The file input disappeared before the upload started.' };
+      const allowed = acceptAttr.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+      const dt = new DataTransfer();
+      for (const url of dataUrls) {
+        let blob: Blob;
+        try {
+          blob = await (await fetch(url)).blob();
+        } catch (e) {
+          return { error: 'unsupported_type', message: `Could not read "${url.slice(0, 40)}…" — ${(e as Error).message}` };
+        }
+        if (blob.size > cap) {
+          return { error: 'file_too_large', message: `File is ${Math.ceil(blob.size / 1048576)} MB; the limit is ${Math.round(cap / 1048576)} MB.` };
+        }
+        const ext = (blob.type.split('/')[1] ?? 'jpg').split(';')[0] || 'jpg';
+        const matches = (p: string) => p === '*/*'
+          || (p.endsWith('/*') ? blob.type.startsWith(p.slice(0, -1)) : p.startsWith('.') ? p === `.${ext}` : p === blob.type);
+        if (allowed.length && !allowed.some(matches)) {
+          return { error: 'unsupported_type', message: `This input accepts "${acceptAttr}" but the file is ${blob.type || 'of unknown type'}.` };
+        }
+        dt.items.add(new File([blob], `upload_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`, { type: blob.type }));
+      }
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return { ok: true, count: dt.files.length, fileInput: input.name || input.id };
+    },
+    args: [attr, urls, accept, UPLOAD_MAX_BYTES],
+  });
+  const r = res[0]?.result as ({ ok: true; count: number; fileInput: string } | UploadFailure) | null;
+  return r ?? { error: 'no_file_input', message: NO_INJECTION_RESULT };
+}
+
 // ── Computer use handler ──────────────────────────────────────────────────────
 
-async function handleComputerUse(action: ComputerAction, windowId?: number): Promise<ComputerToolResult[]> {
+/** Where a computer-tool call came from. MCP-originated calls park the tabs they
+ * open in the separate `Claude (MCP)` group rather than the panel's group (B7). */
+type ActionOrigin = 'panel' | 'mcp';
+
+/** Appends the single trailing `tabContext` block every non-research result
+ * carries (AD-1 / FR-002). Purely additive — the branch's own blocks pass through
+ * untouched, and failing to build the echo never fails the tool call. */
+async function withTabContext(
+  results: ComputerToolResult[],
+  ctx: { requestedTabId?: number; executedOnTabId: number | null; windowId?: number; note?: string },
+): Promise<ComputerToolResult[]> {
+  try {
+    const tabContext = await buildTabContext({ ...ctx, groupConfinement: groupConfinementEnabled, isTracked: isExtensionTrackedGroup });
+    return [...results, { type: 'text', text: JSON.stringify({ tabContext }) }];
+  } catch {
+    return results;
+  }
+}
+
+/** Mirrors the resolved tab into the running task's journal (FR-008) so a
+ * service-worker restart resumes against the tab the task was last acting on.
+ * Fire-and-forget — a journal miss must never fail the tool call. */
+function journalActiveTab(tabId: number): void {
+  const taskId = currentTaskId;
+  if (!taskId) return;
+  void readJournal(taskId).then(journal => {
+    if (!journal || journal.status !== 'in_progress' || journal.activeTabId === tabId) return;
+    return writeJournal({ ...journal, activeTabId: tabId });
+  }).catch(() => {});
+}
+
+/** MAIN-world injection came back with no result — the injected function threw,
+ * the tab navigated mid-call, or the page refuses injection. Reported as an
+ * actionable error instead of the old `Viewport: undefinedxundefined` line (A6). */
+const NO_INJECTION_RESULT = 'Error: could not read the page — the injected script returned no result (the tab may have navigated, or the page blocks script injection). Retry once the page has finished loading.';
+
+/**
+ * captureVisibleTab first, CDP `Page.captureScreenshot` with no clip second — that
+ * ordering is the v3.9.6 blank-screenshot fix and must not be inverted. screenshot.ts
+ * walks the JPEG quality ladder until the payload fits the base64 budget, so an
+ * oversized image is never handed to the API (A3 / FR-009…FR-012).
+ */
+async function captureTabScreenshot(tabId: number): Promise<BudgetedCapture> {
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  return captureBudgeted({
+    captureVisibleTab: async (quality) => {
+      if (tab?.windowId === undefined) return null;
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: toChromeQuality(quality) });
+      const data = dataUrl.split(',')[1] ?? '';
+      // Tiny/empty payload means the compositor handed back a blank frame
+      return data.length < MIN_USABLE_BASE64_CHARS ? null : data;
+    },
+    cdpCapture: async (quality) => {
+      const cdpShot = await cdp(tabId, 'Page.captureScreenshot', {
+        format: 'jpeg',
+        quality: toChromeQuality(quality),
+        captureBeyondViewport: false,
+      }) as { data?: string };
+      return cdpShot?.data ?? null;
+    },
+  });
+}
+
+async function handleComputerUse(action: ComputerAction, windowId?: number, origin: ActionOrigin = 'panel'): Promise<ComputerToolResult[]> {
   if (RESEARCH_ACTIONS.has(action.action)) {
     return handleResearchAction(action);
   }
+  if (SHORTCUT_ACTIONS.has(action.action)) {
+    return handleShortcutAction(action);
+  }
 
-  const tabId = await getWebTabId(windowId);
+  // Explicit target first, then the target window's active tab, then getWebTabId —
+  // which is left untouched, so an action with no target resolves exactly as it
+  // did before (AD-2 / FR-006). A rejected target is reported in `note`, never
+  // silently swapped (FR-007).
+  const { tabId, note } = await getEffectiveTabId(
+    action.target_tab_id,
+    action.target_window_id ?? windowId,
+    { fallback: getWebTabId },
+  );
+  const ctx = { requestedTabId: action.target_tab_id, executedOnTabId: tabId, windowId: action.target_window_id ?? windowId, note };
+  journalActiveTab(tabId);
 
   // Group confinement: when the extension group exists, the computer tool only
   // acts on tabs inside it — the agent never touches (or even observes) tabs
   // outside the group.
   if (groupConfinementEnabled && getExtensionGroupId() !== undefined) {
-    if (!(await isTabInExtensionGroup(tabId))) {
-      return [{ type: 'text', text: 'Confinement: the active tab is outside the Claude Free group. The extension only works inside its tab group — select a tab in the group first.' }];
+    if (!(await isTabInTrackedGroup(tabId))) {
+      return withTabContext([{ type: 'text', text: 'Confinement: the active tab is outside the Claude Free group. The extension only works inside its tab group — select a tab in the group first.' }], ctx);
     }
   }
 
+  const hideSeq = PIXEL_AFFECTING_ACTIONS.has(action.action) ? await hideIndicatorForAction(tabId) : null;
+  try {
+    return await withTabContext(await dispatchComputerAction(action, tabId, origin), ctx);
+  } finally {
+    if (hideSeq !== null) restoreIndicatorAfterAction(tabId, hideSeq);
+  }
+}
+
+async function dispatchComputerAction(action: ComputerAction, tabId: number, origin: ActionOrigin): Promise<ComputerToolResult[]> {
   switch (action.action) {
 
     case 'screenshot': {
-      // Blank screenshot fix: captureVisibleTab is more reliable than CDP clip
-      // which can return white when DPR/clip mismatches or page is mid-paint after scroll.
-      let base64 = '';
       const mediaType = 'image/jpeg';
-      try {
-        const tab = await chrome.tabs.get(tabId);
-        // Wait a frame so post-scroll paints settle
-        await new Promise(r => setTimeout(r, 120));
-        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId!, { format: 'jpeg', quality: 80 });
-        base64 = dataUrl.split(',')[1] ?? '';
-        // If captureVisibleTab returned tiny/empty, fall back to CDP without clip
-        if (base64.length < 1000) throw new Error('captureVisibleTab too small, trying CDP');
-      } catch {
-        try {
-          const shot = await cdp(tabId, 'Page.captureScreenshot', {
-            format: 'jpeg',
-            quality: 80,
-            captureBeyondViewport: false,
-          }) as { data: string };
-          base64 = shot.data;
-        } catch {
-          return [{ type: 'text', text: 'Screenshot failed — tab may not be capturable' }];
-        }
-      }
-      return [{ type: 'image', source: { type: 'base64', media_type: mediaType, data: base64 } }];
+      // Wait a frame so post-scroll paints settle
+      await new Promise(r => setTimeout(r, 120));
+      const shot = await captureTabScreenshot(tabId);
+      if (!shot.ok) return [{ type: 'text', text: `Screenshot failed — ${shot.error}` }];
+      return [{ type: 'image', source: { type: 'base64', media_type: mediaType, data: shot.data } }];
     }
 
     case 'navigate': {
@@ -942,32 +1229,27 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
 
     case 'upload_media': {
       const files = (action.media_files || []) as string[];
-      if (!files.length) return [{ type: 'text', text: 'Error: media_files required (data URLs)' }];
-      // File upload via DataTransfer needs to run in MAIN world
-      const uploadRes = await chrome.scripting.executeScript({
-        target: { tabId },
-        world: 'MAIN' as chrome.scripting.ExecutionWorld,
-        func: async (dataUrls: string[]) => {
-          const input = document.querySelector('input[type="file"]') as HTMLInputElement | null;
-          if (!input) return { error: 'No file input found on page' };
-          const dt = new DataTransfer();
-          for (const url of dataUrls) {
-            try {
-              const res = await fetch(url);
-              const blob = await res.blob();
-              const name = `image_${Date.now()}_${Math.random().toString(36).slice(2,6)}.${blob.type.split('/')[1] || 'jpg'}`;
-              dt.items.add(new File([blob], name, { type: blob.type }));
-            } catch (e) { return { error: `Failed to fetch data URL: ${(e as Error).message}` }; }
-          }
-          input.files = dt.files;
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          return { ok: true, count: dt.files.length, fileInput: input.name || input.id };
-        },
-        args: [files],
-      });
-      await waitForSettlement(tabId);
-      return [{ type: 'text', text: JSON.stringify(uploadRes[0]?.result ?? {}, null, 2) }];
+      if (!files.length) return [{ type: 'text', text: 'Error: media_files required (absolute local paths for the CDP path, or data URLs for the in-page fallback)' }];
+      const attr = `data-claude-upload-${Date.now()}`;
+      const target = await tagFileInput(tabId, attr, action.ref_id, action.selector);
+      if ('error' in target) return [{ type: 'text', text: JSON.stringify(target, null, 2) }];
+      try {
+        const paths = files.filter(f => !/^(data:|blob:|https?:)/i.test(f));
+        if (paths.length && paths.length !== files.length) {
+          return [{ type: 'text', text: JSON.stringify({ error: 'unsupported_type', message: 'media_files mixes local paths with data/blob URLs — send one kind per call.' } satisfies UploadFailure, null, 2) }];
+        }
+        if (paths.length) {
+          const failure = await setFileInputFilesViaCdp(tabId, attr, paths);
+          if (failure) return [{ type: 'text', text: JSON.stringify(failure, null, 2) }];
+          await waitForSettlement(tabId);
+          return [{ type: 'text', text: JSON.stringify({ ok: true, count: paths.length, via: 'cdp' }, null, 2) }];
+        }
+        const result = await uploadViaDataTransfer(tabId, attr, files, target.accept);
+        await waitForSettlement(tabId);
+        return [{ type: 'text', text: JSON.stringify('error' in result ? result : { ...result, via: 'data_transfer' }, null, 2) }];
+      } finally {
+        untagFileInput(tabId, attr);
+      }
     }
 
     case 'validate_form': {
@@ -1054,18 +1336,19 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
       const results = await chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN' as chrome.scripting.ExecutionWorld,
-        func: (f: string) => {
+        func: (f: string, d: number) => {
           const fn = (window as unknown as Record<string, unknown>).__generateAccessibilityTree;
           if (typeof fn !== 'function') {
             return { error: 'Accessibility tree not ready. Try again after the page finishes loading.', pageContent: '', viewport: { width: window.innerWidth, height: window.innerHeight } };
           }
-          return (fn as (f: string, d: number, c: number, r: undefined) => unknown)(f, 15, 50000, undefined);
+          return (fn as (f: string, d: number, c: number, r: undefined) => unknown)(f, d, 50000, undefined);
         },
-        args: [filter],
+        args: [filter, action.depth ?? 15],
       });
       const result = results[0]?.result as { pageContent?: string; viewport?: { width: number; height: number }; error?: string } | null;
-      if (result?.error) return [{ type: 'text', text: `Error: ${result.error}` }];
-      return [{ type: 'text', text: `Viewport: ${result?.viewport?.width}x${result?.viewport?.height}\n${result?.pageContent}` }];
+      if (!result) return [{ type: 'text', text: NO_INJECTION_RESULT }];
+      if (result.error) return [{ type: 'text', text: `Error: ${result.error}` }];
+      return [{ type: 'text', text: `Viewport: ${result.viewport?.width ?? 0}x${result.viewport?.height ?? 0}\n${result.pageContent ?? ''}` }];
     }
 
     case 'get_page_text': {
@@ -1107,13 +1390,13 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
         const results = await chrome.scripting.executeScript({
           target: { tabId },
           world: 'MAIN' as chrome.scripting.ExecutionWorld,
-          func: (q: string) => {
+          func: (q: string, d: number) => {
             const win = window as unknown as Record<string, unknown>;
             const fn = win.__generateAccessibilityTree as ((filter: string, depth: number, cap: number, _r?: unknown) => { pageContent?: string } | undefined) | undefined;
             if (typeof fn !== 'function') {
               return { error: 'Accessibility tree not ready.', matches: [] as string[] };
             }
-            const tree = fn('interactive', 15, 50000, undefined);
+            const tree = fn('interactive', d, 50000, undefined);
             const lines = (tree?.pageContent ?? '').split('\n');
             const tokens = q.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length > 2).slice(0, 12);
             const scored: Array<{ line: string; score: number }> = [];
@@ -1128,11 +1411,12 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
             scored.sort((a, b) => b.score - a.score);
             return { matches: scored.slice(0, 20).map(s => s.line) };
           },
-          args: [query],
+          args: [query, action.depth ?? 15],
         });
         const res = results[0]?.result as { error?: string; matches?: string[] } | null;
-        if (res?.error) return [{ type: 'text', text: `Error: ${res.error}` }];
-        const matches = res?.matches ?? [];
+        if (!res) return [{ type: 'text', text: NO_INJECTION_RESULT }];
+        if (res.error) return [{ type: 'text', text: `Error: ${res.error}` }];
+        const matches = res.matches ?? [];
         if (!matches.length) return [{ type: 'text', text: `No elements matched "${query}". Try read_page_state to see the tree.` }];
         return [{ type: 'text', text: `Matches for "${query}":\n${matches.join('\n')}` }];
       } catch (e) {
@@ -1186,6 +1470,25 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
       }
     }
 
+    case 'list_tabs': {
+      // Full inventory across every window (FR-068) — the wide counterpart to
+      // tabs_context, whose current-tab-plus-task-tabs view can't tell the agent
+      // which other tab it should target. Same 80/200 truncation as tabContext.
+      const all = await chrome.tabs.query({});
+      const tabs = all
+        .filter((t): t is chrome.tabs.Tab & { id: number } => typeof t.id === 'number')
+        .map(t => ({
+          id: t.id,
+          title: (t.title ?? '').slice(0, 80),
+          url: (t.url ?? '').slice(0, 200),
+          windowId: t.windowId,
+          groupId: typeof t.groupId === 'number' ? t.groupId : -1,
+          active: t.active === true,
+          inClaudeGroup: typeof t.groupId === 'number' && t.groupId >= 0 && isExtensionTrackedGroup(t.groupId),
+        }));
+      return [{ type: 'text', text: JSON.stringify({ tabs, tabCount: tabs.length }, null, 2) }];
+    }
+
     case 'read_page_state': {
       // T015/T016: read_page's accessibility tree + viewport, plus console/network
       // errors accumulated since the last call, plus an optional screenshot.
@@ -1196,51 +1499,76 @@ async function handleComputerUse(action: ComputerAction, windowId?: number): Pro
       const results = await chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN' as chrome.scripting.ExecutionWorld,
-        func: (f: string) => {
+        func: (f: string, d: number) => {
           const fn = (window as unknown as Record<string, unknown>).__generateAccessibilityTree;
           if (typeof fn !== 'function') {
             return { error: 'Accessibility tree not ready. Try again after the page finishes loading.', pageContent: '', viewport: { width: window.innerWidth, height: window.innerHeight } };
           }
-          return (fn as (f: string, d: number, c: number, r: undefined) => unknown)(f, 15, 50000, undefined);
+          return (fn as (f: string, d: number, c: number, r: undefined) => unknown)(f, d, 50000, undefined);
         },
-        args: [filter],
+        args: [filter, action.depth ?? 15],
       });
       const result = results[0]?.result as { pageContent?: string; viewport?: { width: number; height: number }; error?: string } | null;
       const { consoleErrors, networkErrors } = drainErrors(tabId);
 
       const parts: string[] = [];
-      if (result?.error) {
+      if (!result) {
+        parts.push(NO_INJECTION_RESULT);
+      } else if (result.error) {
         parts.push(`Error: ${result.error}`);
       } else {
-        parts.push(`Viewport: ${result?.viewport?.width}x${result?.viewport?.height}`);
+        parts.push(`Viewport: ${result.viewport?.width ?? 0}x${result.viewport?.height ?? 0}`);
         if (consoleErrors.length) {
           parts.push(`Console errors (${consoleErrors.length}): ` + consoleErrors.map(e => `[${e.level}] ${e.text}`).join(' | '));
         }
         if (networkErrors.length) {
           parts.push(`Network errors (${networkErrors.length}): ` + networkErrors.map(e => `${e.method} ${e.url} → ${e.status || 'failed'}`).join(' | '));
         }
-        parts.push(result?.pageContent ?? '');
+        parts.push(result.pageContent ?? '');
       }
 
       const blocks: ComputerToolResult[] = [{ type: 'text', text: parts.join('\n') }];
 
       if (action.include_vision) {
-        try {
-          await new Promise(r => setTimeout(r, 120));
-          const tab = await chrome.tabs.get(tabId);
-          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId!, { format: 'jpeg', quality: 80 });
-          const b64 = dataUrl.split(',')[1] ?? '';
-          if (b64.length > 1000) blocks.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } });
-          else throw new Error('fallback to CDP');
-        } catch {
-          try {
-            const shot = await cdp(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 80, captureBeyondViewport: false }) as { data: string };
-            blocks.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: shot.data } });
-          } catch { /* vision is best-effort */ }
+        await new Promise(r => setTimeout(r, 120));
+        const shot = await captureTabScreenshot(tabId);
+        // Vision is best-effort — the accessibility-tree text is still worth returning.
+        if (shot.ok) {
+          blocks.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: shot.data } });
         }
       }
 
       return blocks;
+    }
+
+    case 'read_console_messages': {
+      if (action.pattern && !compilePattern(action.pattern)) {
+        return [{ type: 'text', text: `Error: pattern is not a valid regular expression: ${action.pattern}` }];
+      }
+      await ensureDebugger(tabId);
+      await enableLogNetworkDomains(tabId);
+      const { consoleErrors } = peekErrors(tabId, { limit: action.limit, pattern: action.pattern, onlyErrors: action.onlyErrors });
+      if (action.clear === true) consoleErrorsByTab.delete(tabId);
+      if (!consoleErrors.length) {
+        return [{ type: 'text', text: 'No console errors or warnings captured for this tab. Only error and warning level entries are recorded, and capture starts when the debugger attaches — reload the page if it loaded before this call.' }];
+      }
+      const lines = consoleErrors.map(e => `[${isoStamp(e.timestamp)}] [${e.level}] ${e.text}`);
+      return [{ type: 'text', text: `Console messages (${consoleErrors.length}):\n${lines.join('\n')}` }];
+    }
+
+    case 'read_network_requests': {
+      if (action.urlPattern && !compilePattern(action.urlPattern)) {
+        return [{ type: 'text', text: `Error: urlPattern is not a valid regular expression: ${action.urlPattern}` }];
+      }
+      await ensureDebugger(tabId);
+      await enableLogNetworkDomains(tabId);
+      const { networkErrors } = peekErrors(tabId, { limit: action.limit, urlPattern: action.urlPattern, onlyErrors: action.onlyErrors });
+      if (action.clear === true) networkErrorsByTab.delete(tabId);
+      if (!networkErrors.length) {
+        return [{ type: 'text', text: 'No failed network requests captured for this tab. Only 4xx/5xx responses and outright request failures are recorded, and capture starts when the debugger attaches.' }];
+      }
+      const lines = networkErrors.map(e => `[${isoStamp(e.timestamp)}] ${e.method} ${e.url} → ${e.status || 'failed'}`);
+      return [{ type: 'text', text: `Network requests (${networkErrors.length}):\n${lines.join('\n')}` }];
     }
 
     case 'click_element': {
@@ -1379,6 +1707,14 @@ ${src}
         if (currentTaskId) addTaskTab(currentTaskId, newTab.id).catch(() => {});
 
         let groupId: number | undefined;
+        // MCP-originated tabs go to their own `Claude (MCP)` group (B7), so an
+        // IDE-driven session never reshuffles the side panel's group. Confinement
+        // counts that group as tracked, so the panel doesn't close behind it.
+        if (origin === 'mcp') {
+          const mcpGroupId = await ensureMcpGroup(newTab.id, newTab.windowId);
+          if (typeof mcpGroupId === 'number') groupId = mcpGroupId;
+          return [{ type: 'text', text: JSON.stringify({ success: true, tabId: newTab.id, groupId }) }];
+        }
         // Panel-open grouping: when the side panel opened the extension group,
         // every tab this task opens joins it — the user's current tab and the
         // task's tabs live in one group. Falls back to task-scoped grouping
@@ -1406,7 +1742,7 @@ ${src}
       if (op === 'switch') {
         if (action.tab_id === undefined) return [{ type: 'text', text: JSON.stringify({ success: false, error: 'tab_id required for switch' }) }];
         // Confinement: switching to a tab outside the extension group is refused.
-        if (groupConfinementEnabled && getExtensionGroupId() !== undefined && !(await isTabInExtensionGroup(action.tab_id))) {
+        if (groupConfinementEnabled && getExtensionGroupId() !== undefined && !(await isTabInTrackedGroup(action.tab_id))) {
           return [{ type: 'text', text: JSON.stringify({ success: false, error: 'Confinement: refusing to switch to a tab outside the Claude Free group' }) }];
         }
         await chrome.tabs.update(action.tab_id, { active: true });
@@ -1624,15 +1960,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 // ── MCP / IDE Bridge ─────────────────────────────────────────────────────────
-// Bridge executor reused for MCP_TOGGLE restarts
-const mcpExecutor = (action: ComputerAction) => handleComputerUse(action, undefined);
+// Bridge executor reused for MCP_TOGGLE restarts. The target rides inside the
+// action object (contracts/mcp-target.md §1), so passing target_window_id through
+// is all the bridge needs — previously this hardcoded `undefined`, which made
+// every MCP call land on the last-focused window (D1).
+const mcpExecutor = (action: ComputerAction) => handleComputerUse(action, action.target_window_id, 'mcp');
 
 // Auto-start only if user previously enabled mcpConnected
 chrome.storage.local.get('settings').then(({ settings }) => {
-  if ((settings as AppSettings | undefined)?.mcpConnected) {
+  const s = settings as AppSettings | undefined;
+  if (s?.mcpConnected) {
     startMcpBridge(mcpExecutor).catch((e: unknown) => console.error("[MCP Bridge] Failed to start:", e));
   }
+  syncNativeBridge(s);
 }).catch(() => {});
+
+// Native messaging (B6, FR-042) is a second transport for the same executor, not a
+// replacement for the WebSocket relay. Users without a host manifest installed are
+// left completely alone: the default is off, and nothing is opened until they opt in.
+function syncNativeBridge(settings: AppSettings | undefined): void {
+  if (settings?.nativeMessagingEnabled) startNativeBridge(mcpExecutor);
+  else stopNativeBridge();
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.settings) {
+    syncNativeBridge(changes.settings.newValue as AppSettings | undefined);
+  }
+});
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'MCP_TOGGLE') {
@@ -1644,8 +1999,76 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.type === 'MCP_STATUS') {
-    sendResponse(getMcpBridgeStatus());
+    sendResponse({ ...getMcpBridgeStatus(), native: getNativeBridgeStatus() });
     return false;
   }
   return false;
+});
+
+// ── Scheduled tasks (B9, FR-050-053) ─────────────────────────────────────────
+// Each fire arms a *fresh one-shot* alarm from nextRun() rather than using
+// periodInMinutes, because months and years are unequal lengths (see scheduler.ts).
+// Alarms survive service-worker teardown; the task list lives in storage.local.
+
+/** A past-due task waits 30 s instead of firing immediately: Chrome clamps shorter
+ * delays anyway, and this keeps a restart from running everything at once. */
+async function armTaskAlarm(task: ScheduledTask): Promise<void> {
+  const name = alarmName(task.id);
+  if (!task.enabled) {
+    await chrome.alarms.clear(name);
+    return;
+  }
+  chrome.alarms.create(name, { when: Math.max(task.nextRunAt, Date.now() + 30_000) });
+}
+
+async function syncTaskAlarms(): Promise<void> {
+  const tasks = await listTasks();
+  await Promise.all(tasks.map(armTaskAlarm));
+}
+
+function notify(title: string, message: string): void {
+  try {
+    chrome.notifications.create({
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icon-128.png'),
+      title,
+      message,
+    });
+  } catch (e) {
+    console.warn('[Claude Free] Could not show notification:', e);
+  }
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  const taskId = taskIdFromAlarm(alarm.name);
+  if (!taskId) return;
+  (async () => {
+    const task = await getTask(taskId);
+    if (!task?.enabled) return;
+
+    // The agent loop lives in the side panel, so the prompt is handed over rather
+    // than run here — delivered to an idle panel, else queued for its next open.
+    const outcome = await dispatchPrompt({ prompt: task.prompt, source: 'schedule', label: task.name });
+    const summary = outcome === 'delivered'
+      ? 'Handed to the open side panel.'
+      : 'Queued — it runs the next time the side panel opens.';
+    await logRun({ taskId, ranAt: Date.now(), ok: true, summary });
+    notify(`Scheduled task: ${task.name}`, summary);
+
+    const advanced = await advanceTask(taskId, Date.now());
+    if (advanced) await armTaskAlarm(advanced);
+  })().catch(async (e: unknown) => {
+    const summary = describeError(e);
+    await logRun({ taskId, ranAt: Date.now(), ok: false, summary }).catch(() => {});
+    notify('Scheduled task failed', summary);
+  });
+});
+
+chrome.runtime.onInstalled.addListener(() => { void syncTaskAlarms(); });
+chrome.runtime.onStartup.addListener(() => { void syncTaskAlarms(); });
+
+// The side panel edits tasks through storage, not messages, so the alarm set is
+// rebuilt from whatever it wrote (FR-051).
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes['scheduledTasks']) void syncTaskAlarms();
 });

@@ -1,7 +1,7 @@
 import { Children, cloneElement, useEffect, useId, useState } from 'react';
 import { getSettings, saveSettings } from '@/lib/storage';
 import { PROVIDERS, resolveContextWindow, parseExtraHeaders } from '@/lib/openai-compat';
-import type { AppSettings } from '@/lib/types';
+import type { AppSettings, PlanMode } from '@/lib/types';
 import { DEFAULT_SETTINGS } from '@/lib/types';
 
 const PROVIDER_KEYS = Object.keys(PROVIDERS);
@@ -121,6 +121,23 @@ export function App() {
         <ToggleRow label="Computer use (browser control)" checked={settings.computerUseEnabled} onChange={v => update({ computerUseEnabled: v })} />
         <ToggleRow label="Boss mode" checked={settings.bossMode ?? false} onChange={v => update({ bossMode: v })} />
         <ToggleRow label="Group confinement" checked={settings.groupConfinement ?? true} onChange={v => update({ groupConfinement: v })} />
+        <ToggleRow label="Native messaging bridge (needs a host manifest)" checked={settings.nativeMessagingEnabled} onChange={v => update({ nativeMessagingEnabled: v })} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
+          <Field label="Plan mode">
+            <select value={settings.planMode} onChange={e => update({ planMode: e.target.value as PlanMode })}>
+              <option value="ask">Ask before acting on a new site</option>
+              <option value="skip_all_permission_checks">Skip all permission checks</option>
+              <option value="follow_a_plan">Follow an approved plan</option>
+            </select>
+            <p className="field-hint">Granted sites, saved shortcuts and scheduled tasks are managed in the side panel settings.</p>
+          </Field>
+          <Field label="Compaction mode">
+            <select value={settings.compactionMode} onChange={e => update({ compactionMode: e.target.value as AppSettings['compactionMode'] })}>
+              <option value="digest">Digest — deterministic summary of dropped messages</option>
+              <option value="model">Model — one extra request for a written summary</option>
+            </select>
+          </Field>
+        </div>
       </section>
 
       <section style={{ marginBottom: 28 }}>

@@ -1,21 +1,30 @@
 import { create } from 'zustand';
-import type { AppSettings, Conversation, Message, ContentBlock, AnthropicMessage, AnthropicStreamEvent, ToolUseBlock, ExecutionJournal, TaskProgress } from '@/lib/types';
+import type { AppSettings, Conversation, Message, ContentBlock, AnthropicMessage, AnthropicStreamEvent, AnthropicUsage, ToolUseBlock, ExecutionJournal, TaskProgress } from '@/lib/types';
 import { DEFAULT_SETTINGS } from '@/lib/types';
-import { getSettings, saveSettings, getConversations, saveConversations, generateId, generateTitle, getProviderVault, saveProviderVault } from '@/lib/storage';
+import { getSettings, saveSettings, getConversations, generateId, generateTitle, getProviderVault, saveProviderVault, mergeConversations, upsertConversation, removeConversation } from '@/lib/storage';
 import type { ProviderVault } from '@/lib/storage';
 import { getRecordings, saveRecordings, recordingToText } from '@/lib/recordings';
 import type { Recording } from '@/lib/recordings';
 import { createOpenAICompatibleFetch, resolveContextWindow } from '@/lib/openai-compat';
 import { getEnabledTools, executeTool } from '@/lib/tools';
 import { detectPattern, selectStrategy } from '@/lib/tokenOptimizer';
+import { estimateMessages, fromUsage } from '@/lib/contextMeter';
+import { describeContext, formatHelp, resolveThinkingArg } from './commands';
 import { createSteelManager } from '@/lib/steel-session';
 import type { SteelSession } from '@/lib/steel-client';
 import { buildMemoryContext, saveMemory } from '@/lib/memory';
 import { createProgress, updateProgress, completeStep, getProgress, deleteProgress, buildProgressContext, parsePlanFromText, setPlanSteps } from '@/lib/progress';
+import { decideWithSettings, domainOf, getTurnApprovedDomains, loadGrants, recordDecision } from '@/lib/permissions';
+import type { PermissionDecision } from '@/lib/permissions';
+import { getApprovedPlan } from '@/lib/plans';
+import { RUN_PROMPT_MESSAGE, takeQueuedPrompts } from '@/lib/promptDispatch';
 
 export interface PendingApproval {
   blocks: ToolUseBlock[];
   resolve: (decision: 'approve' | 'reject' | string) => void;
+  /** B4: the hostname the pending actions target, when it could be resolved. Drives
+   * the scope buttons that turn a one-off approval into a per-domain grant (FR-038). */
+  domain?: string;
 }
 
 // T019: ask_user pauses the loop until the user answers, distinct from the tool-
@@ -53,12 +62,31 @@ interface Store {
   attachedRecordingId: string | null;
   steelSession: SteelSession | null;
   steelLiveUrl: string | undefined;
+  /** A5: what the provider billed for the most recent turn, or null when it never
+   * reported anything usable. */
+  lastUsage: AnthropicUsage | null;
+  /** A5: tokens the stored conversation currently occupies. Provider-reported when
+   * available, otherwise the local estimate — never a mix of the two (AD-5). */
+  contextUsed: number;
+  /** The active provider/model's context window, 0 when unknown. */
+  contextLimit: number;
+  /** A7 (turn_answer_start): 'planning' from the moment a turn starts until its
+   * first visible text block begins streaming, then 'answering'. */
+  turnPhase: 'idle' | 'planning' | 'answering';
 
   init: () => Promise<void>;
   newConversation: () => void;
   setActiveConversation: (id: string) => void;
   deleteConversation: (id: string) => void;
   sendMessage: (userContent: ContentBlock[]) => Promise<void>;
+  /** F1: re-run the last user turn, discarding the assistant reply and every tool
+   * round it produced. */
+  retryLast: () => Promise<void>;
+  /** F1: executes one slash command from commands.ts. */
+  runCommand: (name: string, args: string) => Promise<void>;
+  /** F2: replace everything older than the last CTX_ALWAYS_KEEP messages with a
+   * single summary marker. */
+  compactConversation: () => Promise<void>;
   stopGeneration: () => void;
   handleConfinement: (mode: 'hide' | 'close') => void;
   unlockConfinement: () => void;
@@ -67,6 +95,10 @@ interface Store {
   setShowHistory: (v: boolean) => void;
   clearError: () => void;
   approvePending: (correction?: string) => void;
+  /** B4: approve *and* remember the scope, so the next round on this domain need
+   * not ask. Resolves 'approve' like approvePending — the resolve contract in
+   * FR-039 stays `'approve' | 'reject' | free text`. */
+  approvePendingWithScope: (scope: PermissionDecision) => void;
   rejectPending: () => void;
   respondToAskUser: (response: string) => void;
   setShowRecordings: (v: boolean) => void;
@@ -221,6 +253,151 @@ export function summarizeDropped(dropped: AnthropicMessage[]): string {
   if (urls.length) lines.push(`Last URL visited: ${urls[urls.length - 1]}`);
   lines.push('Continue from here — do NOT restart the task from the beginning.');
   return lines.join('\n');
+}
+
+// ── Compaction (F2 / B10) ─────────────────────────────────────────────────────
+// compressForApi trims what is *sent*; compaction rewrites what is *stored*, so a
+// long-running conversation stops growing on disk and in every later request.
+
+/** Exact opening of the marker message compaction leaves behind. The transcript
+ * renderer keys off this to draw it as a divider rather than a user turn, so it
+ * must not change without updating Message.tsx. */
+export const COMPACTION_MARKER_PREFIX = '[Context compacted — ';
+
+export function buildCompactionMarker(droppedCount: number, digest: string): string {
+  const head = `${COMPACTION_MARKER_PREFIX}${droppedCount} earlier message${droppedCount === 1 ? '' : 's'} summarized]`;
+  return digest ? `${head}\n${digest}` : head;
+}
+
+/** A tail that starts with tool results whose matching tool_use just went into the
+ * digest is invalid for strict providers — the boundary has to move past it. */
+function startsWithOrphanToolResult(msg: Message | undefined): boolean {
+  return !!msg && msg.role === 'user' && msg.content.some(b => b.type === 'tool_result');
+}
+
+/** Flattens messages into a plain transcript for the model-mode summary request.
+ * Keeps the newest `maxChars` — the tail is what a summary most needs. */
+function renderTranscript(messages: Message[], maxChars: number): string {
+  const lines: string[] = [];
+  for (const msg of messages) {
+    for (const block of msg.content) {
+      if (block.type === 'text') {
+        lines.push(`${msg.role}: ${truncateText(block.text, 500)}`);
+      } else if (block.type === 'thinking') {
+        continue;
+      } else if (block.type === 'image') {
+        lines.push(`${msg.role}: [screenshot]`);
+      } else if (block.type === 'tool_use') {
+        const input = (block.input ?? {}) as Record<string, unknown>;
+        const act = typeof input['action'] === 'string' ? `${block.name}.${input['action']}` : block.name;
+        lines.push(`tool_use: ${act} ${truncateText(JSON.stringify(input), 200)}`);
+      } else {
+        const text = typeof block.content === 'string'
+          ? block.content
+          : block.content
+              .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+              .map(b => b.text)
+              .join(' ');
+        lines.push(`tool_result: ${truncateText(text || '[screenshot]', 300)}`);
+      }
+    }
+  }
+  const joined = lines.join('\n');
+  return joined.length > maxChars ? joined.slice(-maxChars) : joined;
+}
+
+const SUMMARY_INSTRUCTION = [
+  'Summarize this browser-agent transcript so another agent can continue the task without re-reading it.',
+  'Cover, in at most 12 short lines: the original goal, what has already been done, the current page/state, and anything still outstanding.',
+  'Write plain prose or dashes. No preamble, no markdown headings, no offer to help.',
+].join(' ');
+
+/**
+ * B10: one extra non-streaming request for a written summary of the messages
+ * compaction is about to drop. Returns '' on any failure — the caller then keeps
+ * the deterministic digest, so compaction can never fail a turn.
+ */
+async function requestModelSummary(
+  dropped: Message[],
+  customFetch: typeof fetch,
+  settings: AppSettings,
+): Promise<string> {
+  const transcript = renderTranscript(dropped, 6000);
+  if (!transcript) return '';
+  const resp = await customFetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': 'sk-ant-compat',
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: settings.provider.defaultModel ?? 'openai-large',
+      max_tokens: 512,
+      messages: [{ role: 'user', content: `${SUMMARY_INSTRUCTION}\n\n---\n${transcript}` }],
+    }),
+  });
+  if (!resp.ok) return '';
+  const data = await resp.json() as { content?: Array<{ type: string; text?: string }> };
+  const text = (data.content ?? [])
+    .filter(b => b.type === 'text')
+    .map(b => b.text ?? '')
+    .join('\n')
+    .trim();
+  return truncateText(text, 4000);
+}
+
+/** Deterministic digest, upgraded to a model-written one when compactionMode is
+ * 'model' and that request succeeds. */
+async function buildCompactionDigest(dropped: Message[], settings: AppSettings): Promise<string> {
+  const digest = summarizeDropped(toAnthropicMessages(dropped));
+  if (settings.compactionMode !== 'model') return digest;
+  try {
+    const summary = await requestModelSummary(dropped, createOpenAICompatibleFetch(settings.provider), settings);
+    return summary || digest;
+  } catch {
+    return digest;
+  }
+}
+
+/** Local answer to a slash command (/help, /context, …). The transcript is the
+ * only surface the panel renders, so these land there as an assistant message
+ * rather than going to the provider. */
+function appendLocalNote(text: string): void {
+  if (!useStore.getState().activeConversationId) useStore.getState().newConversation();
+  const convId = useStore.getState().activeConversationId;
+  if (!convId) return;
+  const note: Message = { id: generateId(), role: 'assistant', content: [{ type: 'text', text }], timestamp: Date.now() };
+  useStore.setState(s => ({
+    conversations: patchConversation(s.conversations, convId, c => ({
+      ...c,
+      messages: [...c.messages, note],
+      updatedAt: Date.now(),
+    })),
+  }));
+  const conv = useStore.getState().conversations.find(c => c.id === convId);
+  if (conv) void upsertConversation(conv).catch(() => {});
+}
+
+/** Is this the divider compaction leaves behind? Used both to avoid compacting an
+ * already-compacted head again and to skip it when looking for a turn to retry. */
+function isCompactionMarker(msg: Message | undefined): boolean {
+  if (!msg || msg.role !== 'user') return false;
+  const first = msg.content[0];
+  return !!first && first.type === 'text' && first.text.startsWith(COMPACTION_MARKER_PREFIX);
+}
+
+/** Index of the newest message the user actually typed — not a tool_result carrier
+ * and not a compaction marker. -1 when there is none. */
+function lastTypedUserIndex(messages: Message[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (!msg || msg.role !== 'user') continue;
+    if (isCompactionMarker(msg)) continue;
+    if (msg.content.some(b => b.type === 'tool_result')) continue;
+    return i;
+  }
+  return -1;
 }
 
 export function compressForApi(
@@ -488,6 +665,64 @@ const READ_ONLY_ACTIONS = new Set([
   'wait', 'scroll', 'collect_all_fields', 'validate_form',
 ]);
 
+/** update_plan reaches the loop either as its own tool or as a `computer` action. */
+function isPlanTool(block: ToolUseBlock): boolean {
+  return block.name === 'update_plan'
+    || (block.name === 'computer' && (block.input as Record<string, unknown>).action === 'update_plan');
+}
+
+/** Hostnames a round of page-changing tool calls would touch: each `navigate`
+ * destination, plus the tab the rest would land on. An empty list means the target
+ * could not be resolved (no tabs API under test, chrome:// page), which the gate
+ * deliberately reads as "ask" rather than "allow" (FR-035). */
+async function blockTargetDomains(blocks: ToolUseBlock[]): Promise<string[]> {
+  const domains = new Set<string>();
+  let needsActiveTab = false;
+
+  for (const block of blocks) {
+    if (block.name !== 'computer') continue;
+    const input = block.input as Record<string, unknown>;
+    if (READ_ONLY_ACTIONS.has(input.action as string)) continue;
+
+    if (input.action === 'navigate' && typeof input.url === 'string') {
+      const domain = domainOf(input.url);
+      if (domain) domains.add(domain);
+      continue;
+    }
+    if (typeof input.target_tab_id === 'number') {
+      try {
+        const tab = await chrome.tabs.get(input.target_tab_id);
+        const domain = domainOf(tab.url ?? '');
+        if (domain) domains.add(domain);
+      } catch { /* stale id — background falls back to the active tab, so do we */ }
+      continue;
+    }
+    needsActiveTab = true;
+  }
+
+  if (needsActiveTab) {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const domain = domainOf(tab?.url ?? '');
+      if (domain) domains.add(domain);
+    } catch { /* no tabs API → unknown target */ }
+  }
+  return [...domains];
+}
+
+/**
+ * Appended to every system prompt, whichever variant was built (spec 002
+ * FR-050 knowledgebase treatment + A7 turn_answer_start). Append-only by design:
+ * the boss-mode framing above is asserted verbatim by store.test.ts.
+ */
+const KNOWLEDGEBASE_PROMPT =
+  'ATTACHED DOCUMENTS ARE YOUR KNOWLEDGEBASE. When a message carries files (PDF, Markdown, text, images, video frames), read them first, pull out the facts the task needs, then plan and act on those facts — never ask the user to restate what an attached document already says.';
+
+/** A7: the UI marks the first text of a turn as the start of the answer, so the
+ * model must lead with one line before its first tool call. */
+const ANSWER_START_PROMPT =
+  'Open each turn with one short line saying what you are about to do, then call your first tool — that line is what the UI shows as the start of your answer.';
+
 /**
  * Batch form-filling contract. Without this the model falls back to a
  * read_page_state → type_text loop per field, which costs one full round-trip
@@ -528,6 +763,10 @@ export const useStore = create<Store>((set, get) => ({
   attachedRecordingId: null,
   steelSession: null,
   steelLiveUrl: undefined,
+  lastUsage: null,
+  contextUsed: 0,
+  contextLimit: resolveContextWindow(DEFAULT_SETTINGS.provider),
+  turnPhase: 'idle',
 
   init: async () => {
     const [settings, conversations, recordings, providerVault] = await Promise.all([
@@ -538,9 +777,18 @@ export const useStore = create<Store>((set, get) => ({
       if (saved.apiKey && !settings.provider.apiKey) settings.provider.apiKey = saved.apiKey;
       if (saved.model && !settings.provider.defaultModel) settings.provider.defaultModel = saved.model;
     }
-    set({ settings, conversations, recordings, providerVault });
-    chrome.runtime.onMessage.addListener((msg) => {
+    set({ settings, conversations, recordings, providerVault, contextLimit: resolveContextWindow(settings.provider) });
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg.type === 'STOP_GENERATION') get().stopGeneration();
+      // FR-049/FR-052: a scheduled task or an MCP `run_shortcut` fired in the service
+      // worker, which has no agent loop of its own. Take it only when idle — a busy
+      // panel answers `ok: false` so promptDispatch queues it instead.
+      if (msg.type === RUN_PROMPT_MESSAGE) {
+        const busy = get().isStreaming || get().confinementLocked;
+        if (!busy) void get().sendMessage([{ type: 'text', text: msg.prompt as string }]);
+        sendResponse({ ok: !busy });
+        return false;
+      }
       // Group confinement (v3.4.2): background.ts hid the extension because the
       // user left the tab group, or shut it down because the group was closed.
       if (msg.type === 'CONFINEMENT_CHANGED') {
@@ -570,6 +818,40 @@ export const useStore = create<Store>((set, get) => ({
         }
       }
     });
+
+    // D7/G1: every side panel is its own document with its own copy of the list, so
+    // a second window (or the options page) writing conversations used to be
+    // invisible here until reload. Merge rather than adopt — this window may hold a
+    // conversation the writer never saw.
+    chrome.storage.onChanged?.addListener((changes, area) => {
+      if (area !== 'local') return;
+      const change = changes['conversations'];
+      if (!change) return;
+      const incoming = change.newValue as Conversation[] | undefined;
+      if (!Array.isArray(incoming)) return;
+      const { conversations, isStreaming, activeConversationId } = get();
+      // R2: the echo of our own mid-stream write would replace the assistant message
+      // currently being streamed into. Never merge the conversation we are writing.
+      const safe = isStreaming && activeConversationId
+        ? incoming.filter(c => c.id !== activeConversationId)
+        : incoming;
+      const merged = mergeConversations(conversations, safe);
+      if (merged.length !== conversations.length || merged.some((c, i) => c !== conversations[i])) {
+        set({ conversations: merged });
+      }
+    });
+
+    // FR-052: tasks that fired while every panel was closed are parked in
+    // storage.session. Drain them in the background — init() gates the first paint,
+    // so it must never wait on an agent turn. The queue dedupes per task, so a week
+    // of daily fires is one prompt, not seven.
+    void (async () => {
+      const queued = await takeQueuedPrompts();
+      for (const entry of queued) {
+        if (get().isStreaming || get().confinementLocked) break;
+        await get().sendMessage([{ type: 'text', text: entry.prompt }]);
+      }
+    })();
   },
 
   connectSteel: async () => {
@@ -593,17 +875,28 @@ export const useStore = create<Store>((set, get) => ({
     const id = generateId();
     const conv: Conversation = { id, title: 'New conversation', createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
     const conversations = [conv, ...get().conversations];
-    set({ conversations, activeConversationId: id });
-    saveConversations(conversations);
+    set({ conversations, activeConversationId: id, contextUsed: 0, lastUsage: null });
+    // D6: read-merge-write. A full-array write from this window silently deleted
+    // conversations another window created after this one loaded its copy.
+    void upsertConversation(conv).catch(() => {});
   },
 
-  setActiveConversation: (id) => set({ activeConversationId: id, showHistory: false }),
+  setActiveConversation: (id) => {
+    const conv = get().conversations.find(c => c.id === id);
+    set({
+      activeConversationId: id,
+      showHistory: false,
+      // The meter belongs to the conversation on screen, not to the last request.
+      contextUsed: conv ? estimateMessages(conv.messages) : 0,
+      lastUsage: null,
+    });
+  },
 
   deleteConversation: (id) => {
     const conversations = get().conversations.filter(c => c.id !== id);
     const activeId = get().activeConversationId === id ? (conversations[0]?.id ?? null) : get().activeConversationId;
     set({ conversations, activeConversationId: activeId });
-    saveConversations(conversations);
+    void removeConversation(id).catch(() => {});
   },
 
   stopGeneration: () => {
@@ -617,7 +910,7 @@ export const useStore = create<Store>((set, get) => ({
     if (currentTaskId) {
       chrome.runtime.sendMessage({ type: 'TAB_GROUP_TERMINATE', taskId: currentTaskId }).catch(() => {});
     }
-    set({ isStreaming: false, abortController: null, pendingApproval: null, pendingAskUser: null, currentTaskId: null });
+    set({ isStreaming: false, abortController: null, pendingApproval: null, pendingAskUser: null, currentTaskId: null, turnPhase: 'idle' });
   },
 
   // Group confinement (v3.4.2): background.ts caught the user leaving the
@@ -639,6 +932,7 @@ export const useStore = create<Store>((set, get) => ({
       currentTaskId: null,
       confinementLocked: true,
       confinementReason: mode,
+      turnPhase: 'idle',
     });
   },
 
@@ -656,6 +950,19 @@ export const useStore = create<Store>((set, get) => ({
     if (!pendingApproval) return;
     set({ pendingApproval: null });
     pendingApproval.resolve('reject');
+  },
+
+  approvePendingWithScope: (scope: PermissionDecision) => {
+    const { pendingApproval, activeConversationId } = get();
+    if (!pendingApproval) return;
+    set({ pendingApproval: null });
+    const domain = pendingApproval.domain ?? '';
+    // Record first, resolve second: the loop re-checks grants on its next round, so
+    // the write has to be in flight before the turn continues. A storage failure is
+    // logged inside recordDecision and must not swallow the approval.
+    void recordDecision(scope, { domain, conversationId: activeConversationId ?? '' })
+      .catch(() => {})
+      .finally(() => pendingApproval.resolve('approve'));
   },
 
   respondToAskUser: (response: string) => {
@@ -703,7 +1010,9 @@ export const useStore = create<Store>((set, get) => ({
     }
 
     const settings = { ...current, ...patch, provider: newProvider };
-    set({ settings });
+    // A5: switching provider or model changes the denominator the meter reports
+    // against, so recompute it here rather than waiting for the next request.
+    set({ settings, contextLimit: resolveContextWindow(newProvider) });
     await saveSettings(settings);
     // Notify background to start/stop MCP bridge when mcpConnected toggles
     if (patch.mcpConnected !== undefined && patch.mcpConnected !== current.mcpConnected) {
@@ -745,6 +1054,135 @@ export const useStore = create<Store>((set, get) => ({
 
   setAttachedRecording: (id) => set({ attachedRecordingId: id }),
 
+  // F2: replace the head of the stored conversation with one summary marker. This
+  // shrinks what is *kept*, unlike compressForApi() which only shrinks what is
+  // *sent* — a conversation that outgrew the window stayed outgrown before this.
+  compactConversation: async () => {
+    const { activeConversationId, settings, conversations } = get();
+    if (!activeConversationId) return;
+    const conv = conversations.find(c => c.id === activeConversationId);
+    if (!conv) return;
+
+    const messages = conv.messages;
+    let cut = messages.length - CTX_ALWAYS_KEEP;
+    if (cut <= 0) return;
+    // A tail beginning with tool results whose tool_use just went into the digest
+    // is rejected by strict providers, so move the boundary past it.
+    while (cut < messages.length - 1 && startsWithOrphanToolResult(messages[cut])) cut++;
+
+    const dropped = messages.slice(0, cut);
+    // Nothing new to free when the only thing in front of the boundary is the
+    // marker a previous compaction left; re-wrapping it would loop forever.
+    if (!dropped.length || (dropped.length === 1 && isCompactionMarker(dropped[0]))) return;
+
+    const digest = await buildCompactionDigest(dropped, settings);
+    const marker: Message = {
+      id: generateId(),
+      role: 'user',
+      content: [{ type: 'text', text: buildCompactionMarker(dropped.length, digest) }],
+      timestamp: Date.now(),
+    };
+    const next = [marker, ...messages.slice(cut)];
+
+    set(s => ({
+      conversations: patchConversation(s.conversations, activeConversationId, c => ({
+        ...c,
+        messages: next,
+        updatedAt: Date.now(),
+      })),
+    }));
+    const updated = get().conversations.find(c => c.id === activeConversationId);
+    if (updated) await upsertConversation(updated).catch(() => {});
+    // The provider's figure described the pre-compaction history, so it is stale by
+    // definition — drop it and re-measure locally (AD-5: never mix the two).
+    set({ contextUsed: estimateMessages(next), lastUsage: null });
+  },
+
+  // F1: throw away the last assistant reply and every tool round it produced, then
+  // resend the user turn that started it.
+  retryLast: async () => {
+    const { isStreaming, activeConversationId, conversations } = get();
+    if (isStreaming || !activeConversationId) return;
+    const conv = conversations.find(c => c.id === activeConversationId);
+    if (!conv) return;
+
+    const idx = lastTypedUserIndex(conv.messages);
+    if (idx < 0) {
+      appendLocalNote('Nothing to retry — this conversation has no message of yours yet.');
+      return;
+    }
+    const content = conv.messages[idx].content;
+
+    // sendMessage() appends the user turn itself, so the original has to go too.
+    set(s => ({
+      conversations: patchConversation(s.conversations, activeConversationId, c => ({
+        ...c,
+        messages: c.messages.slice(0, idx),
+        updatedAt: Date.now(),
+      })),
+    }));
+    const trimmed = get().conversations.find(c => c.id === activeConversationId);
+    if (trimmed) await upsertConversation(trimmed).catch(() => {});
+
+    await get().sendMessage(content);
+  },
+
+  // F1: the slash commands from commands.ts. Everything here is local — a command
+  // never reaches the provider, and its answer lands in the transcript because that
+  // is the only surface the panel renders.
+  runCommand: async (name, args) => {
+    if (get().isStreaming) return;
+    switch (name) {
+      case 'retry':
+        await get().retryLast();
+        return;
+      case 'compact':
+        await get().compactConversation();
+        return;
+      case 'context': {
+        const { contextLimit, settings, lastUsage, contextUsed } = get();
+        // AD-5: the provider's number when it gave one, the local estimate
+        // otherwise — never the larger of the two.
+        const used = lastUsage && fromUsage(lastUsage).inputTokens > 0
+          ? contextUsed
+          : estimateMessages(activeConversation(get)?.messages ?? []);
+        set({ contextUsed: used });
+        appendLocalNote(describeContext(used, contextLimit, settings));
+        return;
+      }
+      case 'thinking': {
+        const showThinking = resolveThinkingArg(args, get().settings.showThinking);
+        await get().updateSettings({ showThinking });
+        appendLocalNote(showThinking ? 'Thinking blocks are now shown.' : 'Thinking blocks are now hidden.');
+        return;
+      }
+      case 'new':
+        get().newConversation();
+        return;
+      case 'clear': {
+        const id = get().activeConversationId;
+        if (!id) return;
+        set(s => ({
+          conversations: patchConversation(s.conversations, id, c => ({
+            ...c,
+            messages: [],
+            title: 'New conversation',
+            updatedAt: Date.now(),
+          })),
+        }));
+        const cleared = get().conversations.find(c => c.id === id);
+        if (cleared) await upsertConversation(cleared).catch(() => {});
+        set({ contextUsed: 0, lastUsage: null });
+        return;
+      }
+      case 'help':
+        appendLocalNote(formatHelp());
+        return;
+      default:
+        appendLocalNote(`Unknown command: /${name}`);
+    }
+  },
+
   sendMessage: async (userContent: ContentBlock[]) => {
     const { settings, attachedRecordingId, recordings } = get();
 
@@ -782,11 +1220,17 @@ export const useStore = create<Store>((set, get) => ({
     }));
 
     const abortController = new AbortController();
-    set({ isStreaming: true, abortController, error: null });
+    // lastUsage is per-turn: a provider that reports usage once and then stops must
+    // not leave the meter quoting a figure from an earlier request (AD-5).
+    set({ isStreaming: true, abortController, error: null, lastUsage: null });
 
     const customFetch = createOpenAICompatibleFetch(settings.provider);
     const tools = getEnabledTools(settings.computerUseEnabled);
     const debugMode = (settings as any).debugMode ?? false;
+    // A5: one window figure for the whole turn — the compressor's budget and the
+    // context meter's denominator must not disagree.
+    const contextWindow = resolveContextWindow(settings.provider);
+    set({ contextLimit: contextWindow });
 
     // T024-T029: task id + name for tab-group scoping (background.ts createOrJoinGroup).
     const taskId = generateId();
@@ -859,7 +1303,7 @@ export const useStore = create<Store>((set, get) => ({
         const historyMessages = compressForApi(
           toAnthropicMessages(activeConversation(get)?.messages.slice(0, -1) ?? []),
           debugMode,
-          resolveContextWindow(settings.provider),
+          contextWindow,
         );
 
         const body: Record<string, unknown> = {
@@ -1031,6 +1475,12 @@ export const useStore = create<Store>((set, get) => ({
         }
         
         if (effectiveSystem) body['system'] = effectiveSystem;
+        // T086: append-only parity lines, after every other section so the
+        // asserted prefixes above stay untouched.
+        {
+          const parity = [KNOWLEDGEBASE_PROMPT, tools.length > 0 ? ANSWER_START_PROMPT : ''].filter(Boolean);
+          body['system'] = [body['system'] as string | undefined, ...parity].filter(Boolean).join('\n\n');
+        }
         if (tools.length > 0) {
           body['tools'] = tools;
           body['tool_choice'] = { type: 'auto' };
@@ -1042,39 +1492,69 @@ export const useStore = create<Store>((set, get) => ({
         let currentToolInput = '';
         let currentToolBlock: ContentBlock | null = null;
         let stopReason = 'end_turn';
+        // F6: reasoning-model chain of thought arrives as its own block (see
+        // buildAnthropicStream) and must not be appended to the visible answer.
+        let thinkingBuf = '';
+        let thinkingOpen = false;
+
+        // A7: every round starts in planning and flips the moment visible text
+        // starts arriving, so the UI can stop saying "thinking" while text streams.
+        set({ turnPhase: 'planning' });
 
         for await (const event of streamWithRetry(body, customFetch, abortController.signal, debugMode)) {
           if (event.type === 'content_block_start') {
             const cb = event.content_block;
             if (cb.type === 'text') {
               textBuf = '';
+              if (get().turnPhase !== 'answering') set({ turnPhase: 'answering' });
+            } else if (cb.type === 'thinking') {
+              thinkingBuf = '';
+              thinkingOpen = true;
             } else if (cb.type === 'tool_use') {
               currentToolBlock = { ...cb } as ContentBlock;
               currentToolInput = '';
             }
           } else if (event.type === 'content_block_delta') {
             if (event.delta.type === 'text_delta') {
-              textBuf += event.delta.text;
+              // The adapter streams a thinking block's body as text_delta too (the
+              // Anthropic stream union has no thinking_delta), so which buffer this
+              // belongs to is decided by whichever block is currently open.
+              let open: ContentBlock;
+              if (thinkingOpen) {
+                thinkingBuf += event.delta.text;
+                open = { type: 'thinking', thinking: thinkingBuf };
+              } else {
+                textBuf += event.delta.text;
+                open = { type: 'text', text: textBuf };
+              }
               // Update ONLY this iteration's assistant message (unique assistantId)
               set(s => ({
                 conversations: patchConversation(s.conversations, convId, c => ({
                   ...c,
                   messages: c.messages.map(m =>
                     m.id === assistantId
-                      ? { ...m, content: [...finishedBlocks, { type: 'text' as const, text: textBuf }] }
+                      ? { ...m, content: [...finishedBlocks, open] }
                       : m,
                   ),
                 })),
               }));
             } else if (event.delta.type === 'input_json_delta') {
               currentToolInput += event.delta.partial_json;
+            } else if ((event.delta as { type: string }).type === 'thinking_delta') {
+              // A genuine Anthropic extended-thinking stream, for the passthrough path.
+              thinkingBuf += (event.delta as { thinking?: string }).thinking ?? '';
+              thinkingOpen = true;
             }
           } else if (event.type === 'content_block_stop') {
             // Close whichever block is actually open. Checking textBuf first meant
             // a provider that interleaved a trailing text delta with an open
             // tool_use block silently DROPPED the tool call — the agent narrated
             // the action and never performed it.
-            if (currentToolBlock?.type === 'tool_use') {
+            if (thinkingOpen) {
+              if (thinkingBuf) finishedBlocks.push({ type: 'thinking', thinking: thinkingBuf });
+              thinkingBuf = '';
+              thinkingOpen = false;
+            } else if (currentToolBlock?.type === 'tool_use') {
               if (textBuf) {
                 finishedBlocks.push({ type: 'text', text: textBuf });
                 textBuf = '';
@@ -1094,6 +1574,17 @@ export const useStore = create<Store>((set, get) => ({
             }
           } else if (event.type === 'message_delta') {
             stopReason = event.delta.stop_reason;
+            // D8/A5: the provider's own accounting, finally read.
+            if (event.usage) {
+              const { inputTokens, outputTokens } = fromUsage(event.usage);
+              set({
+                lastUsage: event.usage,
+                contextLimit: contextWindow,
+                contextUsed: inputTokens > 0
+                  ? inputTokens + outputTokens
+                  : estimateMessages(activeConversation(get)?.messages ?? []),
+              });
+            }
           } else if (event.type === 'error') {
             throw new Error(event.error.message);
           }
@@ -1101,6 +1592,11 @@ export const useStore = create<Store>((set, get) => ({
 
         // Flush blocks the provider never closed (stream ended without a final
         // content_block_stop) so a complete tool call isn't thrown away.
+        if (thinkingBuf) {
+          finishedBlocks.push({ type: 'thinking', thinking: thinkingBuf });
+          thinkingBuf = '';
+          thinkingOpen = false;
+        }
         if (textBuf) {
           finishedBlocks.push({ type: 'text', text: textBuf });
           textBuf = '';
@@ -1143,25 +1639,58 @@ export const useStore = create<Store>((set, get) => ({
           if (plan) await setPlanSteps(taskId, plan.totalSteps, plan.planSummary);
         }
 
+        // T083 (B3): 'follow_a_plan' lets nothing but update_plan run until a plan for
+        // this conversation has been approved (FR-034). Blocked blocks still get a
+        // tool_result below, so no tool_use is ever left without one.
+        const planGateActive = settings.planMode === 'follow_a_plan'
+          && !(await getApprovedPlan(convId));
+        const blockedIds = new Set(
+          planGateActive ? toolUseBlocks.filter(b => !isPlanTool(b)).map(b => b.id) : [],
+        );
+        const runnableBlocks = toolUseBlocks.filter(b => !blockedIds.has(b.id));
+
         // T022: execute_js always requires approval regardless of settings.requireApproval —
         // it's the one action with unbounded blast radius (arbitrary script execution).
-        const containsExecuteJs = toolUseBlocks.some(b =>
+        const containsExecuteJs = runnableBlocks.some(b =>
           b.name === 'computer' && (b.input as Record<string, unknown>).action === 'execute_js'
         );
         // Read-only actions change nothing on the page, so pausing for approval on
         // them only slowed the agent down (a form task is mostly reads). Boss mode
         // means full authority: no per-round pause at all, execute_js excepted.
-        const needsApproval = toolUseBlocks.some(b => {
+        const needsApproval = runnableBlocks.some(b => {
           if (b.name !== 'computer') return true;
           return !READ_ONLY_ACTIONS.has((b.input as Record<string, unknown>).action as string);
         });
+
+        // T082 (B4): a standing per-domain grant can stand in for the pause. An
+        // unresolvable target is passed through as '' so decide() answers 'ask' for
+        // it — an unknown page never inherits another domain's grant (FR-035).
+        let askDomains: string[] = [];
+        if (needsApproval) {
+          const resolved = await blockTargetDomains(runnableBlocks);
+          const grants = await loadGrants();
+          const turnApprovedDomains = getTurnApprovedDomains();
+          askDomains = (resolved.length > 0 ? resolved : ['']).filter(domain =>
+            decideWithSettings(grants, {
+              domain,
+              conversationId: convId,
+              turnApprovedDomains,
+              requireApproval: settings.requireApproval,
+              planMode: settings.planMode,
+            }) === 'ask',
+          );
+        }
+
+        // 'skip_all_permission_checks' is planMode's boss mode: it drops the pause but
+        // keeps the execute_js carve-out, exactly as bossMode does.
+        const bypassApproval = settings.bossMode || settings.planMode === 'skip_all_permission_checks';
         const gateApproval = containsExecuteJs
-          || (settings.requireApproval && !settings.bossMode && needsApproval);
+          || (settings.requireApproval && !bypassApproval && needsApproval && askDomains.length > 0);
 
         // Approval gate — pause and show pending actions to the user before executing
-        if (gateApproval && settings.computerUseEnabled) {
+        if (gateApproval && settings.computerUseEnabled && runnableBlocks.length > 0) {
           const decision = await new Promise<string>(resolve => {
-            set({ pendingApproval: { blocks: toolUseBlocks, resolve } });
+            set({ pendingApproval: { blocks: runnableBlocks, resolve, domain: askDomains.find(Boolean) } });
           });
           set({ pendingApproval: null });
 
@@ -1207,6 +1736,20 @@ export const useStore = create<Store>((set, get) => ({
         const { steelSession } = get();
         for (const block of toolUseBlocks) {
           try {
+            // T083: plan mode blocked this one. Answer it as an instruction rather
+            // than an error so the model's next move is to call update_plan (FR-034).
+            if (blockedIds.has(block.id)) {
+              toolResults.push({
+                type: 'tool_result',
+                tool_use_id: block.id,
+                content: [{ type: 'text', text: JSON.stringify({
+                  plan_required: true,
+                  note: 'Plan mode is "follow_a_plan": call update_plan and wait for the user to approve it before any other action.',
+                }) }],
+              });
+              continue;
+            }
+
             // T019: ask_user pauses the loop for a direct user response instead of
             // going through executeTool()/background.ts at all — there's no CDP
             // action to run, only a UI prompt to wait on.
@@ -1229,7 +1772,7 @@ export const useStore = create<Store>((set, get) => ({
               continue;
             }
 
-            const resultContent = await executeTool(block, steelSession);
+            const resultContent = await executeTool(block, steelSession, { conversationId: convId });
 
             if (block.name === 'computer') {
               const act = (block.input as Record<string, unknown>).action as string;
@@ -1450,8 +1993,27 @@ export const useStore = create<Store>((set, get) => ({
         clearTimeout(timeoutTimer);
       }
 
-      set({ isStreaming: false, abortController: null });
-      saveConversations(get().conversations);
+      set({ isStreaming: false, abortController: null, turnPhase: 'idle' });
+
+      // D6: read-merge-write instead of a destructive full-array write. Post-loop
+      // only — the in-flight persistence during the loop is the journal snapshot.
+      const finalConv = get().conversations.find(c => c.id === convId);
+      if (finalConv) await upsertConversation(finalConv).catch(() => {});
+
+      // A5: a provider that reported real input tokens stays authoritative; anything
+      // else (no usage at all, or the input_tokens: 0 the streaming path used to
+      // send) falls back to measuring what is actually stored. Never a mix (AD-5).
+      const reported = get().lastUsage;
+      if (finalConv && (!reported || fromUsage(reported).inputTokens === 0)) {
+        set({ contextUsed: estimateMessages(finalConv.messages) });
+      }
+
+      // F2: auto-compaction runs here, after the loop, so history is never rewritten
+      // underneath an in-flight round.
+      const { settings: current, contextUsed, contextLimit } = get();
+      if (current.autoCompact && contextLimit > 0 && contextUsed > contextLimit * current.compactThreshold) {
+        await get().compactConversation();
+      }
 
       // Issue 16: fire-and-forget AI title generation after the first exchange
       if (isFirstExchange) {
@@ -1473,7 +2035,8 @@ export const useStore = create<Store>((set, get) => ({
                   set(s => ({
                     conversations: patchConversation(s.conversations, convId, c => ({ ...c, title })),
                   }));
-                  saveConversations(get().conversations);
+                  const titled = get().conversations.find(c => c.id === convId);
+                  if (titled) void upsertConversation(titled).catch(() => {});
                 }
               })
               .catch(() => {});

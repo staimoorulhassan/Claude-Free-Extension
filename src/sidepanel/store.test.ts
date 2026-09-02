@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { AppSettings, AnthropicMessage, ContentBlock } from '@/lib/types';
+import type { AppSettings, AnthropicMessage, ContentBlock, Conversation, Message } from '@/lib/types';
 import { DEFAULT_SETTINGS } from '@/lib/types';
 
 // ── Mocks for store.ts's dependencies ───────────────────────────────────────────
@@ -46,7 +46,9 @@ vi.mock('@/lib/progress', () => ({
   parsePlanFromText: vi.fn(() => null),
 }));
 
-import { compressForApi, streamMessages, streamWithRetry, useStore } from './store';
+import { resolveContextWindow } from '@/lib/openai-compat';
+import { estimateMessages } from '@/lib/contextMeter';
+import { COMPACTION_MARKER_PREFIX, compressForApi, streamMessages, streamWithRetry, useStore } from './store';
 
 // ── Test helpers ─────────────────────────────────────────────────────────────────
 
@@ -931,5 +933,1037 @@ describe('useStore — group confinement (v3.4.2)', () => {
     expect(sendMessageMock).toHaveBeenCalledWith({ type: 'GET_CONFINEMENT_STATE' }, expect.any(Function));
     expect(useStore.getState().confinementLocked).toBe(true);
     expect(useStore.getState().confinementReason).toBe('hide');
+  });
+});
+
+// ── T041: context meter, reasoning blocks, turn phase, compaction, commands ──────
+// Shared scaffolding for the suites below. Every one of them resets the meter and
+// confinement state too, because zustand state outlives a single test.
+
+const POLLINATIONS_WINDOW = resolveContextWindow(DEFAULT_SETTINGS.provider);
+
+function seedStore(overrides: {
+  messages?: Message[];
+  settings?: Record<string, unknown>;
+  state?: Record<string, unknown>;
+} = {}) {
+  const conv: Conversation = {
+    id: 'conv-1',
+    title: 'seeded',
+    createdAt: 1,
+    updatedAt: 1,
+    messages: overrides.messages ?? [],
+  };
+  useStore.setState({
+    conversations: [conv],
+    activeConversationId: 'conv-1',
+    settings: {
+      ...DEFAULT_SETTINGS,
+      computerUseEnabled: false,
+      requireApproval: false,
+      autoCompact: false,
+      ...(overrides.settings ?? {}),
+    } as unknown as AppSettings,
+    isStreaming: false,
+    error: null,
+    abortController: null,
+    pendingApproval: null,
+    pendingAskUser: null,
+    currentTaskId: null,
+    confinementLocked: false,
+    confinementReason: null,
+    recordings: [],
+    attachedRecordingId: null,
+    steelSession: null,
+    lastUsage: null,
+    contextUsed: 0,
+    contextLimit: POLLINATIONS_WINDOW,
+    turnPhase: 'idle',
+    ...(overrides.state ?? {}),
+  } as never);
+  return conv;
+}
+
+function msg(role: 'user' | 'assistant', content: ContentBlock[], id = `m-${idCounter++}`): Message {
+  return { id, role, content, timestamp: 1000 };
+}
+let idCounter = 0;
+
+function textOf(m: Message | undefined): string {
+  const first = m?.content[0];
+  return first && first.type === 'text' ? first.text : '';
+}
+
+function activeMessages(): Message[] {
+  return useStore.getState().conversations.find(c => c.id === useStore.getState().activeConversationId)?.messages ?? [];
+}
+
+function installChromeMock() {
+  Object.assign(globalThis, {
+    chrome: {
+      runtime: { sendMessage: vi.fn(() => Promise.resolve()), onMessage: { addListener: vi.fn() } },
+      storage: {
+        local: {
+          get: vi.fn(() => Promise.resolve({})),
+          set: vi.fn(() => Promise.resolve()),
+          remove: vi.fn(() => Promise.resolve()),
+        },
+        sync: {
+          get: vi.fn(() => Promise.resolve({})),
+          set: vi.fn(() => Promise.resolve()),
+        },
+      },
+    },
+  });
+}
+
+function usageSSE(usage: Record<string, number>, text = 'ok') {
+  return sseEvents([
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage },
+  ]);
+}
+
+function endSSE(text = 'done') {
+  return sseEvents([
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null } },
+  ]);
+}
+
+describe('useStore — context meter (A5 / D8 / AD-5)', () => {
+  beforeEach(() => {
+    installChromeMock();
+    customFetchMock.mockReset();
+    executeToolMock.mockReset();
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('adopts the usage the provider reports on message_delta', async () => {
+    seedStore();
+    customFetchMock.mockImplementation(async () =>
+      makeFakeResponse({
+        chunks: [usageSSE({ input_tokens: 900, cache_read_input_tokens: 8000, output_tokens: 100 })],
+      }).response,
+    );
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'hi' }]);
+
+    const s = useStore.getState();
+    // Cached prompt tokens still occupy the window: 900 + 8000 input, + 100 output.
+    expect(s.contextUsed).toBe(9000);
+    expect(s.contextLimit).toBe(POLLINATIONS_WINDOW);
+    expect(s.lastUsage).toEqual({ input_tokens: 900, cache_read_input_tokens: 8000, output_tokens: 100 });
+  });
+
+  it('falls back to the local estimate when the provider reports no input tokens', async () => {
+    seedStore();
+    customFetchMock.mockImplementation(async () =>
+      makeFakeResponse({ chunks: [usageSSE({ input_tokens: 0, output_tokens: 0 })] }).response,
+    );
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'x'.repeat(400) }]);
+
+    expect(useStore.getState().contextUsed).toBe(estimateMessages(activeMessages()));
+    expect(useStore.getState().contextUsed).toBeGreaterThan(0);
+  });
+
+  it('estimates locally when the provider sends no usage at all', async () => {
+    seedStore();
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [endSSE('short')] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'y'.repeat(800) }]);
+
+    expect(useStore.getState().lastUsage).toBeNull();
+    expect(useStore.getState().contextUsed).toBe(estimateMessages(activeMessages()));
+  });
+
+  it('keeps the provider figure even when the local estimate is larger (never Math.max)', async () => {
+    seedStore();
+    customFetchMock.mockImplementation(async () =>
+      makeFakeResponse({ chunks: [usageSSE({ input_tokens: 12, output_tokens: 3 })] }).response,
+    );
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'z'.repeat(8000) }]);
+
+    expect(useStore.getState().contextUsed).toBe(15);
+    expect(estimateMessages(activeMessages())).toBeGreaterThan(1000);
+  });
+
+  it('resets the meter when a conversation is switched or created', () => {
+    seedStore({ messages: [msg('user', [{ type: 'text', text: 'a'.repeat(400) }])], state: { contextUsed: 5000 } });
+
+    useStore.getState().setActiveConversation('conv-1');
+    expect(useStore.getState().contextUsed).toBe(100);
+    expect(useStore.getState().lastUsage).toBeNull();
+
+    useStore.getState().newConversation();
+    expect(useStore.getState().contextUsed).toBe(0);
+  });
+
+  it('recomputes the limit when the provider changes', async () => {
+    seedStore();
+    expect(useStore.getState().contextLimit).toBe(POLLINATIONS_WINDOW);
+
+    await useStore.getState().updateSettings({
+      provider: { ...DEFAULT_SETTINGS.provider, contextWindow: 200_000 },
+    });
+
+    expect(useStore.getState().contextLimit).toBe(200_000);
+  });
+});
+
+describe('useStore — reasoning deltas become thinking blocks (F6)', () => {
+  beforeEach(() => {
+    installChromeMock();
+    customFetchMock.mockReset();
+    executeToolMock.mockReset();
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('keeps the chain of thought out of the visible answer', async () => {
+    seedStore();
+    const chunks = sseEvents([
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'weighing ' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'options' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'The answer' } },
+      { type: 'content_block_stop', index: 1 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null } },
+    ]);
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [chunks] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'think' }]);
+
+    const assistant = activeMessages().find(m => m.role === 'assistant');
+    expect(assistant?.content).toEqual([
+      { type: 'thinking', thinking: 'weighing options' },
+      { type: 'text', text: 'The answer' },
+    ]);
+  });
+
+  it('flushes a thinking block the provider never closed', async () => {
+    seedStore();
+    const chunks = sseEvents([
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'cut off mid-thought' } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null } },
+    ]);
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [chunks] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'think' }]);
+
+    const assistant = activeMessages().find(m => m.role === 'assistant');
+    expect(assistant?.content).toEqual([{ type: 'thinking', thinking: 'cut off mid-thought' }]);
+  });
+});
+
+describe('useStore — turnPhase (A7 turn_answer_start)', () => {
+  beforeEach(() => {
+    installChromeMock();
+    customFetchMock.mockReset();
+    executeToolMock.mockReset();
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('plans until the first text block starts, then answers, then goes idle', async () => {
+    seedStore();
+    const phases: string[] = [];
+    const unsub = useStore.subscribe(s => {
+      if (phases[phases.length - 1] !== s.turnPhase) phases.push(s.turnPhase);
+    });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [endSSE('hello')] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'hi' }]);
+    unsub();
+
+    expect(phases.indexOf('planning')).toBeGreaterThanOrEqual(0);
+    expect(phases.indexOf('planning')).toBeLessThan(phases.indexOf('answering'));
+    expect(useStore.getState().turnPhase).toBe('idle');
+  });
+
+  it('is idle again after a failed turn', async () => {
+    seedStore();
+    customFetchMock.mockImplementation(async () =>
+      makeFakeResponse({
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        errorText: '{"error":{"message":"Provider 400: unsupported parameter"}}',
+      }).response,
+    );
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'hi' }]);
+
+    expect(useStore.getState().error).toBeTruthy();
+    expect(useStore.getState().turnPhase).toBe('idle');
+  });
+
+  it('is idle after stopGeneration', () => {
+    seedStore({ state: { turnPhase: 'answering', isStreaming: true, abortController: new AbortController() } });
+    useStore.getState().stopGeneration();
+    expect(useStore.getState().turnPhase).toBe('idle');
+  });
+});
+
+// ── compactConversation (F2 / B10) ──────────────────────────────────────────────
+
+/** n alternating user/assistant text messages, oldest first. */
+function transcript(n: number): Message[] {
+  return Array.from({ length: n }, (_, i) =>
+    msg(i % 2 === 0 ? 'user' : 'assistant', [{ type: 'text', text: `turn ${i}` }], `t-${i}`),
+  );
+}
+
+function markerText(): string {
+  return textOf(activeMessages()[0]);
+}
+
+describe('useStore — compactConversation (F2)', () => {
+  beforeEach(() => {
+    installChromeMock();
+    customFetchMock.mockReset();
+    executeToolMock.mockReset();
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('replaces the head with one single-block user marker and keeps the last 6 messages', async () => {
+    seedStore({ messages: transcript(14) });
+
+    await useStore.getState().compactConversation();
+
+    const messages = activeMessages();
+    expect(messages).toHaveLength(7);
+    const marker = messages[0];
+    expect(marker.role).toBe('user');
+    // The renderer only recognises a single text block starting with the prefix.
+    expect(marker.content).toHaveLength(1);
+    expect(marker.content[0].type).toBe('text');
+    expect(markerText().startsWith(COMPACTION_MARKER_PREFIX)).toBe(true);
+    expect(markerText()).toContain('8 earlier messages summarized]');
+    // The tail is preserved verbatim.
+    expect(messages.slice(1).map(m => textOf(m))).toEqual([
+      'turn 8', 'turn 9', 'turn 10', 'turn 11', 'turn 12', 'turn 13',
+    ]);
+  });
+
+  it('says "1 earlier message" in the singular', async () => {
+    seedStore({ messages: transcript(7) });
+    await useStore.getState().compactConversation();
+    expect(markerText()).toContain('1 earlier message summarized]');
+  });
+
+  it('carries the deterministic digest inside the marker', async () => {
+    seedStore({ messages: transcript(14) });
+    await useStore.getState().compactConversation();
+    expect(markerText()).toContain('Original request: turn 0');
+    expect(markerText()).toContain('do NOT restart the task from the beginning');
+  });
+
+  it('is a no-op for a conversation short enough to send whole', async () => {
+    seedStore({ messages: transcript(6) });
+    await useStore.getState().compactConversation();
+    expect(activeMessages()).toHaveLength(6);
+    expect(markerText()).toBe('turn 0');
+  });
+
+  it('does not compact again when only a previous marker precedes the boundary', async () => {
+    seedStore({ messages: transcript(14) });
+    await useStore.getState().compactConversation();
+    const afterFirst = activeMessages();
+
+    await useStore.getState().compactConversation();
+
+    expect(activeMessages()).toEqual(afterFirst);
+  });
+
+  it('moves the boundary past a tool_result tail so no orphan is left first', async () => {
+    // 13 messages, so the untouched boundary (length − 6) lands exactly on the
+    // tool_result whose tool_use is about to be summarized away — strict providers
+    // reject a history that opens with an orphaned result.
+    const messages = [
+      ...transcript(6),
+      msg('assistant', [{ type: 'tool_use', id: 'tu_1', name: 'computer', input: { action: 'screenshot' } }], 'tu'),
+      msg('user', [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'shot' }], 'tr'),
+      msg('assistant', [{ type: 'text', text: 'looked' }], 'a1'),
+      msg('user', [{ type: 'text', text: 'next' }], 'u1'),
+      msg('assistant', [{ type: 'text', text: 'sure' }], 'a2'),
+      msg('user', [{ type: 'text', text: 'more' }], 'u2'),
+      msg('assistant', [{ type: 'text', text: 'ok' }], 'a3'),
+    ];
+    expect(messages).toHaveLength(13);
+    expect(messages[messages.length - 6].id).toBe('tr');
+    seedStore({ messages });
+
+    await useStore.getState().compactConversation();
+
+    const kept = activeMessages();
+    expect(kept[0].role).toBe('user');
+    expect(markerText().startsWith(COMPACTION_MARKER_PREFIX)).toBe(true);
+    // 'tr' went into the digest alongside its tool_use; the tail starts after it.
+    expect(kept.some(m => m.id === 'tr')).toBe(false);
+    expect(kept.map(m => m.id).slice(1)).toEqual(['a1', 'u1', 'a2', 'u2', 'a3']);
+    expect(markerText()).toContain('8 earlier messages summarized]');
+    expect(markerText()).toContain('screenshot');
+  });
+
+  it('drops the stale provider figure and re-measures what is left', async () => {
+    seedStore({ messages: transcript(14), state: { contextUsed: 30_000, lastUsage: { input_tokens: 30_000 } } });
+
+    await useStore.getState().compactConversation();
+
+    expect(useStore.getState().lastUsage).toBeNull();
+    expect(useStore.getState().contextUsed).toBe(estimateMessages(activeMessages()));
+  });
+
+  it('does nothing when there is no active conversation', async () => {
+    seedStore();
+    useStore.setState({ activeConversationId: null });
+    await expect(useStore.getState().compactConversation()).resolves.toBeUndefined();
+  });
+});
+
+describe('useStore — model-written compaction summary (B10)', () => {
+  beforeEach(() => {
+    installChromeMock();
+    customFetchMock.mockReset();
+    executeToolMock.mockReset();
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('asks the model for a summary and uses it instead of the digest', async () => {
+    seedStore({ messages: transcript(14), settings: { compactionMode: 'model' } });
+    customFetchMock.mockImplementation(async () => ({
+      ok: true,
+      json: async () => ({ content: [{ type: 'text', text: 'The user asked for turn 0 and it is done.' }] }),
+    }));
+
+    await useStore.getState().compactConversation();
+
+    expect(customFetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse((customFetchMock.mock.calls[0][1] as { body: string }).body) as {
+      messages: Array<{ content: string }>;
+      max_tokens: number;
+    };
+    expect(body.messages[0].content).toContain('Summarize this browser-agent transcript');
+    expect(body.messages[0].content).toContain('user: turn 0');
+    expect(markerText()).toContain('The user asked for turn 0 and it is done.');
+    expect(markerText()).not.toContain('do NOT restart the task');
+  });
+
+  it('keeps the deterministic digest when the summary request fails', async () => {
+    seedStore({ messages: transcript(14), settings: { compactionMode: 'model' } });
+    customFetchMock.mockImplementation(async () => {
+      throw new Error('offline');
+    });
+
+    await useStore.getState().compactConversation();
+
+    expect(markerText().startsWith(COMPACTION_MARKER_PREFIX)).toBe(true);
+    expect(markerText()).toContain('do NOT restart the task from the beginning');
+  });
+
+  it('keeps the digest when the summary response is not ok', async () => {
+    seedStore({ messages: transcript(14), settings: { compactionMode: 'model' } });
+    customFetchMock.mockImplementation(async () => ({ ok: false, json: async () => ({}) }));
+
+    await useStore.getState().compactConversation();
+
+    expect(markerText()).toContain('do NOT restart the task from the beginning');
+  });
+});
+
+describe('useStore — auto-compaction threshold', () => {
+  beforeEach(() => {
+    installChromeMock();
+    customFetchMock.mockReset();
+    executeToolMock.mockReset();
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('compacts after the turn once reported usage crosses compactThreshold', async () => {
+    // compactThreshold is a fraction of the window, not a percentage.
+    seedStore({ messages: transcript(12), settings: { autoCompact: true, compactThreshold: 0.75 } });
+    customFetchMock.mockImplementation(async () =>
+      makeFakeResponse({ chunks: [usageSSE({ input_tokens: POLLINATIONS_WINDOW - 1000, output_tokens: 10 })] }).response,
+    );
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'one more' }]);
+
+    expect(markerText().startsWith(COMPACTION_MARKER_PREFIX)).toBe(true);
+    expect(activeMessages()).toHaveLength(7);
+  });
+
+  it('leaves the conversation alone when usage is below the threshold', async () => {
+    seedStore({ messages: transcript(12), settings: { autoCompact: true, compactThreshold: 0.75 } });
+    customFetchMock.mockImplementation(async () =>
+      makeFakeResponse({ chunks: [usageSSE({ input_tokens: 100, output_tokens: 10 })] }).response,
+    );
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'one more' }]);
+
+    expect(activeMessages()).toHaveLength(14);
+    expect(markerText()).toBe('turn 0');
+  });
+
+  it('leaves the conversation alone when autoCompact is off', async () => {
+    seedStore({ messages: transcript(12), settings: { autoCompact: false, compactThreshold: 0.75 } });
+    customFetchMock.mockImplementation(async () =>
+      makeFakeResponse({ chunks: [usageSSE({ input_tokens: POLLINATIONS_WINDOW - 1000, output_tokens: 10 })] }).response,
+    );
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'one more' }]);
+
+    expect(activeMessages()).toHaveLength(14);
+  });
+});
+
+// ── retryLast + runCommand (F1) ─────────────────────────────────────────────────
+
+describe('useStore — retryLast (F1)', () => {
+  beforeEach(() => {
+    installChromeMock();
+    customFetchMock.mockReset();
+    executeToolMock.mockReset();
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('discards the previous answer and resends the same user turn', async () => {
+    seedStore({
+      messages: [
+        msg('user', [{ type: 'text', text: 'what is 2+2' }], 'u'),
+        msg('assistant', [{ type: 'text', text: 'a bad answer' }], 'a'),
+      ],
+    });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [endSSE('4')] }).response);
+
+    await useStore.getState().retryLast();
+
+    const messages = activeMessages();
+    expect(messages).toHaveLength(2);
+    expect(messages[0].role).toBe('user');
+    expect(textOf(messages[0])).toBe('what is 2+2');
+    // A fresh message id, not the discarded one.
+    expect(messages[0].id).not.toBe('u');
+    expect(messages[1].content).toEqual([{ type: 'text', text: '4' }]);
+  });
+
+  it('drops every tool round the discarded answer produced', async () => {
+    seedStore({
+      messages: [
+        msg('user', [{ type: 'text', text: 'book it' }], 'u'),
+        msg('assistant', [{ type: 'tool_use', id: 'tu_1', name: 'computer', input: {} }], 'a1'),
+        msg('user', [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'clicked' }], 'tr'),
+        msg('assistant', [{ type: 'text', text: 'gave up' }], 'a2'),
+      ],
+    });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [endSSE('booked')] }).response);
+
+    await useStore.getState().retryLast();
+
+    const messages = activeMessages();
+    expect(messages).toHaveLength(2);
+    expect(textOf(messages[0])).toBe('book it');
+    expect(textOf(messages[1])).toBe('booked');
+    // The request carried exactly one user turn — the retried one.
+    const body = JSON.parse((customFetchMock.mock.calls[0][1] as { body: string }).body) as {
+      messages: AnthropicMessage[];
+    };
+    expect(body.messages).toHaveLength(1);
+  });
+
+  it('retries the user turn before a compaction marker, never the marker itself', async () => {
+    seedStore({
+      messages: [
+        msg('user', [{ type: 'text', text: `${COMPACTION_MARKER_PREFIX}4 earlier messages summarized]` }], 'marker'),
+        msg('user', [{ type: 'text', text: 'the real question' }], 'u'),
+        msg('assistant', [{ type: 'text', text: 'bad' }], 'a'),
+      ],
+    });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [endSSE('good')] }).response);
+
+    await useStore.getState().retryLast();
+
+    const messages = activeMessages();
+    expect(messages.map(m => textOf(m))).toEqual([
+      `${COMPACTION_MARKER_PREFIX}4 earlier messages summarized]`,
+      'the real question',
+      'good',
+    ]);
+  });
+
+  it('notes there is nothing to retry when the user has not spoken', async () => {
+    seedStore({ messages: [msg('assistant', [{ type: 'text', text: 'hello' }], 'a')] });
+
+    await useStore.getState().retryLast();
+
+    expect(customFetchMock).not.toHaveBeenCalled();
+    expect(textOf(activeMessages()[1])).toContain('Nothing to retry');
+  });
+
+  it('refuses to retry while a turn is streaming', async () => {
+    seedStore({
+      messages: [msg('user', [{ type: 'text', text: 'hi' }], 'u')],
+      state: { isStreaming: true },
+    });
+
+    await useStore.getState().retryLast();
+
+    expect(customFetchMock).not.toHaveBeenCalled();
+    expect(activeMessages()).toHaveLength(1);
+  });
+});
+
+describe('useStore — runCommand (F1 slash commands)', () => {
+  beforeEach(() => {
+    installChromeMock();
+    customFetchMock.mockReset();
+    executeToolMock.mockReset();
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('lists every command for /help without calling the provider', async () => {
+    seedStore();
+    await useStore.getState().runCommand('help', '');
+
+    const note = textOf(activeMessages()[0]);
+    for (const name of ['/retry', '/compact', '/context', '/thinking', '/new', '/clear', '/help']) {
+      expect(note).toContain(name);
+    }
+    expect(customFetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reports the meter and reads compactThreshold as a fraction, not a percentage', async () => {
+    seedStore({
+      messages: [msg('user', [{ type: 'text', text: 'a'.repeat(4000) }])],
+      settings: { autoCompact: true, compactThreshold: 0.8 },
+    });
+
+    await useStore.getState().runCommand('context', '');
+
+    const note = textOf(activeMessages()[1]);
+    expect(note).toContain('Auto-compaction fires at 80%.');
+    expect(note).toContain('1.0k');
+    expect(useStore.getState().contextUsed).toBe(1000);
+  });
+
+  it('quotes the provider figure in /context when one was reported', async () => {
+    seedStore({
+      messages: [msg('user', [{ type: 'text', text: 'a'.repeat(4000) }])],
+      state: { contextUsed: 7000, lastUsage: { input_tokens: 7000 } },
+    });
+
+    await useStore.getState().runCommand('context', '');
+
+    expect(textOf(activeMessages()[1])).toContain('7.0k');
+  });
+
+  it('accepts /compact with an empty argument string', async () => {
+    seedStore({ messages: transcript(14) });
+
+    await useStore.getState().runCommand('compact', '');
+
+    expect(activeMessages()).toHaveLength(7);
+    expect(markerText().startsWith(COMPACTION_MARKER_PREFIX)).toBe(true);
+  });
+
+  it('routes /retry through retryLast', async () => {
+    seedStore({
+      messages: [
+        msg('user', [{ type: 'text', text: 'again' }], 'u'),
+        msg('assistant', [{ type: 'text', text: 'old' }], 'a'),
+      ],
+    });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [endSSE('new')] }).response);
+
+    await useStore.getState().runCommand('retry', '');
+
+    expect(textOf(activeMessages()[1])).toBe('new');
+  });
+
+  it('toggles thinking visibility, honouring on/off and a bare toggle', async () => {
+    seedStore({ settings: { showThinking: true } });
+
+    await useStore.getState().runCommand('thinking', 'off');
+    expect(useStore.getState().settings.showThinking).toBe(false);
+    expect(textOf(activeMessages()[0])).toContain('now hidden');
+
+    await useStore.getState().runCommand('thinking', 'on');
+    expect(useStore.getState().settings.showThinking).toBe(true);
+
+    await useStore.getState().runCommand('thinking', '');
+    expect(useStore.getState().settings.showThinking).toBe(false);
+  });
+
+  it('empties the conversation on /clear but keeps it in the list', async () => {
+    seedStore({ messages: transcript(4), state: { contextUsed: 500, lastUsage: { input_tokens: 500 } } });
+
+    await useStore.getState().runCommand('clear', '');
+
+    expect(activeMessages()).toEqual([]);
+    expect(useStore.getState().conversations).toHaveLength(1);
+    expect(useStore.getState().contextUsed).toBe(0);
+    expect(useStore.getState().lastUsage).toBeNull();
+  });
+
+  it('starts a fresh conversation on /new', async () => {
+    seedStore({ messages: transcript(4) });
+
+    await useStore.getState().runCommand('new', '');
+
+    expect(useStore.getState().conversations).toHaveLength(2);
+    expect(useStore.getState().activeConversationId).not.toBe('conv-1');
+    expect(activeMessages()).toEqual([]);
+  });
+
+  it('answers an unknown command instead of silently doing nothing', async () => {
+    seedStore();
+    await useStore.getState().runCommand('nope', '');
+    expect(textOf(activeMessages()[0])).toBe('Unknown command: /nope');
+  });
+
+  it('ignores every command while a turn is streaming', async () => {
+    seedStore({ messages: transcript(14), state: { isStreaming: true } });
+
+    await useStore.getState().runCommand('compact', '');
+    await useStore.getState().runCommand('help', '');
+
+    expect(activeMessages()).toHaveLength(14);
+  });
+});
+
+// ── D7/G1/R2: chrome.storage.onChanged merge ────────────────────────────────────
+
+describe('useStore — cross-window conversation merge (D7/G1/R2)', () => {
+  let fire: (changes: Record<string, { newValue?: unknown }>, area: string) => void;
+
+  beforeEach(async () => {
+    fire = () => {};
+    Object.assign(globalThis, {
+      chrome: {
+        runtime: {
+          sendMessage: vi.fn(() => Promise.resolve()),
+          onMessage: { addListener: vi.fn() },
+        },
+        storage: {
+          local: {
+            get: vi.fn(() => Promise.resolve({})),
+            set: vi.fn(() => Promise.resolve()),
+            remove: vi.fn(() => Promise.resolve()),
+          },
+          sync: { get: vi.fn(() => Promise.resolve({})), set: vi.fn(() => Promise.resolve()) },
+          onChanged: {
+            addListener: vi.fn((fn: (c: Record<string, { newValue?: unknown }>, a: string) => void) => {
+              fire = fn;
+            }),
+          },
+        },
+      },
+    });
+    customFetchMock.mockReset();
+    await useStore.getState().init();
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  function stored(id: string, updatedAt: number, messageCount = 1): Conversation {
+    return {
+      id,
+      title: id,
+      createdAt: updatedAt,
+      updatedAt,
+      messages: Array.from({ length: messageCount }, (_, i) =>
+        msg('user', [{ type: 'text', text: `${id}-${i}` }], `${id}-m${i}`),
+      ),
+    };
+  }
+
+  it('adopts a conversation another window created', () => {
+    seedStore({ state: { conversations: [stored('mine', 2000)], activeConversationId: 'mine' } });
+
+    fire({ conversations: { newValue: [stored('theirs', 3000), stored('mine', 2000)] } }, 'local');
+
+    expect(useStore.getState().conversations.map(c => c.id)).toEqual(['theirs', 'mine']);
+  });
+
+  it('keeps a local conversation the writer had never seen', () => {
+    seedStore({ state: { conversations: [stored('local-only', 5000)], activeConversationId: 'local-only' } });
+
+    fire({ conversations: { newValue: [stored('theirs', 1000)] } }, 'local');
+
+    expect(useStore.getState().conversations.map(c => c.id)).toEqual(['local-only', 'theirs']);
+  });
+
+  it('never overwrites the conversation currently being streamed into (R2)', () => {
+    const live = stored('live', 9000, 5);
+    seedStore({ state: { conversations: [live], activeConversationId: 'live', isStreaming: true } });
+
+    // A stale snapshot of the live conversation plus a genuinely new one.
+    fire({ conversations: { newValue: [stored('live', 9999, 1), stored('other', 4000)] } }, 'local');
+
+    const after = useStore.getState().conversations;
+    expect(after.find(c => c.id === 'live')?.messages).toHaveLength(5);
+    expect(after.some(c => c.id === 'other')).toBe(true);
+  });
+
+  it('ignores changes to another storage area and to other keys', () => {
+    seedStore({ state: { conversations: [stored('mine', 2000)], activeConversationId: 'mine' } });
+
+    fire({ conversations: { newValue: [stored('theirs', 3000)] } }, 'sync');
+    fire({ settings: { newValue: { theme: 'dark' } } }, 'local');
+    fire({ conversations: { newValue: undefined } }, 'local');
+
+    expect(useStore.getState().conversations.map(c => c.id)).toEqual(['mine']);
+  });
+});
+
+describe('useStore — plan mode + per-domain permissions (B3/B4)', () => {
+  let localBag: Record<string, unknown>;
+  let sessionBag: Record<string, unknown>;
+
+  function area(bag: Record<string, unknown>) {
+    return {
+      get: vi.fn(async (key?: string | string[] | null) => {
+        if (key === null || key === undefined) return { ...bag };
+        const keys = Array.isArray(key) ? key : [key];
+        const out: Record<string, unknown> = {};
+        for (const k of keys) if (k in bag) out[k] = bag[k];
+        return out;
+      }),
+      set: vi.fn(async (items: Record<string, unknown>) => { Object.assign(bag, items); }),
+      remove: vi.fn(async () => {}),
+    };
+  }
+
+  function seed(settingsOverride: Record<string, unknown> = {}) {
+    useStore.setState({
+      conversations: [],
+      activeConversationId: null,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        computerUseEnabled: true,
+        requireApproval: true,
+        ...settingsOverride,
+      } as unknown as AppSettings,
+      isStreaming: false,
+      error: null,
+      abortController: null,
+      pendingApproval: null,
+      recordings: [],
+      attachedRecordingId: null,
+      steelSession: null,
+    });
+  }
+
+  function computerSSE(input: Record<string, unknown>, name = 'computer', id = 'tool_1') {
+    return sseEvents([
+      { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id, name, input: {} } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null } },
+    ]);
+  }
+
+  function doneSSE() {
+    return sseEvents([
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null } },
+    ]);
+  }
+
+  beforeEach(() => {
+    localBag = {};
+    sessionBag = {};
+    Object.assign(globalThis, {
+      chrome: {
+        runtime: { sendMessage: vi.fn(() => Promise.resolve()), onMessage: { addListener: vi.fn() } },
+        storage: { local: area(localBag), session: area(sessionBag) },
+        tabs: {
+          query: vi.fn(async () => [{ id: 7, url: 'https://example.com/page' }]),
+          get: vi.fn(async () => ({ id: 7, url: 'https://example.com/page' })),
+        },
+      },
+    });
+    customFetchMock.mockReset();
+    executeToolMock.mockReset().mockResolvedValue([{ type: 'text', text: 'ok' }]);
+    getEnabledToolsMock.mockReset().mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    delete (globalThis as { chrome?: unknown }).chrome;
+    vi.restoreAllMocks();
+  });
+
+  it('asks on the target domain when no grant covers it, and names that domain', async () => {
+    seed();
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [doneSSE()] }).response);
+    customFetchMock.mockImplementationOnce(async () =>
+      makeFakeResponse({ chunks: [computerSSE({ action: 'left_click', coordinate: [4, 4] })] }).response);
+
+    const turn = useStore.getState().sendMessage([{ type: 'text', text: 'click it' }]);
+    await vi.waitFor(() => expect(useStore.getState().pendingApproval).not.toBeNull());
+    expect(useStore.getState().pendingApproval?.domain).toBe('example.com');
+
+    useStore.getState().rejectPending();
+    await turn;
+    expect(executeToolMock).not.toHaveBeenCalled();
+  });
+
+  it('skips the pause when a durable all_chats grant already covers the domain', async () => {
+    seed();
+    localBag.permissionGrants = [{ domain: 'example.com', scope: 'all_chats', grantedAt: 1 }];
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [doneSSE()] }).response);
+    customFetchMock.mockImplementationOnce(async () =>
+      makeFakeResponse({ chunks: [computerSSE({ action: 'left_click', coordinate: [4, 4] })] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'click it' }]);
+
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().pendingApproval).toBeNull();
+  });
+
+  it('skip_all_permission_checks bypasses the pause without any grant', async () => {
+    seed({ planMode: 'skip_all_permission_checks' });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [doneSSE()] }).response);
+    customFetchMock.mockImplementationOnce(async () =>
+      makeFakeResponse({ chunks: [computerSSE({ action: 'left_click', coordinate: [4, 4] })] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'click it' }]);
+
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('follow_a_plan blocks a non-plan action with plan_required instead of running it', async () => {
+    seed({ planMode: 'follow_a_plan' });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [doneSSE()] }).response);
+    customFetchMock.mockImplementationOnce(async () =>
+      makeFakeResponse({ chunks: [computerSSE({ action: 'left_click', coordinate: [4, 4] })] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'click it' }]);
+
+    expect(executeToolMock).not.toHaveBeenCalled();
+    expect(useStore.getState().pendingApproval).toBeNull();
+    const texts = useStore.getState().conversations
+      .flatMap(c => c.messages)
+      .flatMap(m => m.content)
+      .filter((b): b is Extract<ContentBlock, { type: 'tool_result' }> => b.type === 'tool_result')
+      .flatMap(b => (Array.isArray(b.content) ? b.content : []))
+      .map(b => JSON.stringify(b));
+    expect(texts.some(t => t.includes('plan_required'))).toBe(true);
+  });
+
+  it('never blocks update_plan itself, and passes the conversation id to executeTool', async () => {
+    seed({ planMode: 'follow_a_plan', requireApproval: false });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [doneSSE()] }).response);
+    customFetchMock.mockImplementationOnce(async () =>
+      makeFakeResponse({ chunks: [computerSSE({ steps: ['one'] }, 'update_plan')] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'plan it' }]);
+
+    expect(executeToolMock).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'update_plan' }),
+      null,
+      expect.objectContaining({ conversationId: expect.any(String) }),
+    );
+  });
+
+  it('lets actions run once an approved plan exists for the conversation', async () => {
+    seed({ planMode: 'follow_a_plan', requireApproval: false });
+    useStore.getState().newConversation();
+    const convId = useStore.getState().activeConversationId;
+    sessionBag.plans = [
+      { id: 'plan_1', conversationId: convId, steps: [], createdAt: Date.now(), approval: 'approved', domains: [] },
+    ];
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [doneSSE()] }).response);
+    customFetchMock.mockImplementationOnce(async () =>
+      makeFakeResponse({ chunks: [computerSSE({ action: 'left_click', coordinate: [4, 4] })] }).response);
+
+    await useStore.getState().sendMessage([{ type: 'text', text: 'click it' }]);
+
+    expect(executeToolMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('approvePendingWithScope writes the grant, then resolves approve', async () => {
+    seed();
+    const resolve = vi.fn();
+    useStore.setState({
+      activeConversationId: 'conv_1',
+      pendingApproval: { blocks: [], resolve, domain: 'example.com' },
+    });
+
+    useStore.getState().approvePendingWithScope('allow_all_chats');
+
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalledWith('approve'));
+    expect(useStore.getState().pendingApproval).toBeNull();
+    expect(localBag.permissionGrants).toEqual([
+      expect.objectContaining({ domain: 'example.com', scope: 'all_chats' }),
+    ]);
+  });
+
+  it('still asks when the target domain cannot be resolved at all', async () => {
+    seed();
+    (globalThis as unknown as { chrome: { tabs: { query: unknown } } }).chrome.tabs.query =
+      vi.fn(async () => { throw new Error('no tabs api'); });
+    customFetchMock.mockImplementation(async () => makeFakeResponse({ chunks: [doneSSE()] }).response);
+    customFetchMock.mockImplementationOnce(async () =>
+      makeFakeResponse({ chunks: [computerSSE({ action: 'left_click', coordinate: [4, 4] })] }).response);
+
+    const turn = useStore.getState().sendMessage([{ type: 'text', text: 'click it' }]);
+    await vi.waitFor(() => expect(useStore.getState().pendingApproval).not.toBeNull());
+    expect(useStore.getState().pendingApproval?.domain).toBeUndefined();
+
+    useStore.getState().rejectPending();
+    await turn;
   });
 });

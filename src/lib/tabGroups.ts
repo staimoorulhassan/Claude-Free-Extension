@@ -57,40 +57,94 @@ export function getGroupId(taskId: string): number | undefined {
   return groupsByTask.get(taskId);
 }
 
-/** Title of the extension-wide group created when the side panel opens, so the
- * user's current tab and every tab the extension opens live in one place and
- * stay visually separated from unrelated browsing. */
+/** Title of the group created when the side panel opens, so the user's current
+ * tab and every tab the extension opens live in one place and stay visually
+ * separated from unrelated browsing. */
 const EXTENSION_GROUP_TITLE = 'Claude Free';
 
-let extensionGroupId: number | undefined;
+/** Tabs driven through the MCP bridge get their own group (spec 002 B7) so an
+ * IDE-driven run stays visually separate from what the side panel is doing. */
+const MCP_GROUP_TITLE = 'Claude (MCP)';
+const GROUP_COLOR_MCP: chrome.tabGroups.ColorEnum = 'purple';
+
+const WINDOW_ID_NONE = -1;
+
+/**
+ * windowId → that window's extension group. One group per window (spec 002 D10):
+ * the pre-3.10 module singleton meant a second window either fought over the
+ * first window's group or silently lost confinement. Insertion order is kept
+ * meaningful — the most recently created group is last, which is what the
+ * windowId-less `getExtensionGroupId()` returns for callers that predate
+ * multi-window support.
+ */
+const groupsByWindow = new Map<number, number>();
+let mcpGroupId: number | undefined;
+
 const EXTENSION_GROUP_ID_KEY = 'extensionGroupId';
+const MCP_GROUP_ID_KEY = 'mcpGroupId';
 
 // MV3 service workers can be torn down and re-created mid-session; persist the
-// extension group id so a restart reuses the SAME group. chrome.storage.session is
-// cleared when the browser closes, so a fresh Chrome session always starts a brand
-// new group — never latching onto a stale "Claude Free" group from a prior session
-// (which is what caused "already opened in another tab").
+// group ids so a restart reuses the SAME groups. chrome.storage.session is
+// cleared when the browser closes, so a fresh Chrome session always starts brand
+// new groups — never latching onto a stale "Claude Free" group from a prior
+// session (which is what caused "already opened in another tab").
 export async function restoreExtensionGroup(): Promise<void> {
+  groupsByWindow.clear();
+  mcpGroupId = undefined;
   try {
-    const { [EXTENSION_GROUP_ID_KEY]: saved } = await chrome.storage.session.get(EXTENSION_GROUP_ID_KEY);
-    extensionGroupId = typeof saved === 'number' ? saved : undefined;
+    const saved = await chrome.storage.session.get([EXTENSION_GROUP_ID_KEY, MCP_GROUP_ID_KEY]);
+    // Pre-3.10 wrote a bare number here. Session storage dies with the browser
+    // session, so a legacy value is discarded rather than migrated (spec 002 AD-6).
+    const pairs = saved[EXTENSION_GROUP_ID_KEY];
+    if (Array.isArray(pairs)) {
+      for (const pair of pairs) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const [windowId, groupId] = pair as unknown[];
+        if (typeof windowId === 'number' && typeof groupId === 'number') {
+          groupsByWindow.set(windowId, groupId);
+        }
+      }
+    }
+    const savedMcp = saved[MCP_GROUP_ID_KEY];
+    if (typeof savedMcp === 'number') mcpGroupId = savedMcp;
   } catch {
-    extensionGroupId = undefined;
+    groupsByWindow.clear();
+    mcpGroupId = undefined;
   }
 }
 
 async function persistExtensionGroup(): Promise<void> {
   try {
-    if (extensionGroupId === undefined) {
+    if (groupsByWindow.size === 0) {
       await chrome.storage.session.remove(EXTENSION_GROUP_ID_KEY);
     } else {
-      await chrome.storage.session.set({ [EXTENSION_GROUP_ID_KEY]: extensionGroupId });
+      await chrome.storage.session.set({ [EXTENSION_GROUP_ID_KEY]: [...groupsByWindow] });
     }
   } catch { /* storage.session may be unavailable; the in-memory value still works */ }
 }
 
-/** Groups an ungrouped web tab into the extension group, or returns the group
- * the tab is already in (never hijacks a user's own group). Returns undefined
+async function persistMcpGroup(): Promise<void> {
+  try {
+    if (mcpGroupId === undefined) {
+      await chrome.storage.session.remove(MCP_GROUP_ID_KEY);
+    } else {
+      await chrome.storage.session.set({ [MCP_GROUP_ID_KEY]: mcpGroupId });
+    }
+  } catch { /* see persistExtensionGroup */ }
+}
+
+/** Tabs the extension can never group: the browser's own UI and other extensions. */
+function isGroupableTab(tab: chrome.tabs.Tab): boolean {
+  if (!tab.url) return false;
+  return !tab.url.startsWith('chrome-extension://') && !tab.url.startsWith('chrome://');
+}
+
+function windowIdOf(tab: chrome.tabs.Tab): number {
+  return typeof tab.windowId === 'number' ? tab.windowId : WINDOW_ID_NONE;
+}
+
+/** Groups an ungrouped web tab into its window's extension group, or returns the
+ * group the tab is already in (never hijacks a user's own group). Returns undefined
  * when the tab can't be grouped (extension/chrome:// pages, closed tab, races). */
 export async function ensureExtensionGroup(tabId: number): Promise<number | undefined> {
   let tab: chrome.tabs.Tab;
@@ -99,19 +153,22 @@ export async function ensureExtensionGroup(tabId: number): Promise<number | unde
   } catch {
     return undefined;
   }
-  if (!tab.url || tab.url.startsWith('chrome-extension://') || tab.url.startsWith('chrome://')) return undefined;
+  if (!isGroupableTab(tab)) return undefined;
+  const windowId = windowIdOf(tab);
   // Always start a FRESH group on a new session. Only reuse a group we created
-  // THIS session (extensionGroupId in memory/persisted); never adopt a stale
-  // "Claude Free" group from a previous Chrome session or a user's own group —
-  // otherwise the extension latches onto the old window, shows "already opened in
-  // another tab", and confinement hides it instead of starting clean.
-  if (extensionGroupId !== undefined && typeof tab.groupId === 'number' && tab.groupId === extensionGroupId) {
+  // THIS session for THIS window; never adopt a stale "Claude Free" group from a
+  // previous Chrome session or a user's own group — otherwise the extension
+  // latches onto the old window, shows "already opened in another tab", and
+  // confinement hides it instead of starting clean.
+  const existing = groupsByWindow.get(windowId);
+  if (existing !== undefined && typeof tab.groupId === 'number' && tab.groupId === existing) {
     return tab.groupId;
   }
   try {
     const groupId = await chrome.tabs.group({ tabIds: [tabId] });
     await chrome.tabGroups.update(groupId, { title: EXTENSION_GROUP_TITLE, color: GROUP_COLOR_ACTIVE });
-    extensionGroupId = groupId;
+    groupsByWindow.delete(windowId); // re-insert so "newest last" stays true
+    groupsByWindow.set(windowId, groupId);
     await persistExtensionGroup();
     return groupId;
   } catch {
@@ -119,45 +176,123 @@ export async function ensureExtensionGroup(tabId: number): Promise<number | unde
   }
 }
 
-/** The extension group's id, if it exists this session (undefined after the
- * group is closed — callers fall back to task-scoped grouping). */
+/**
+ * Adds a tab to the shared `Claude (MCP)` group, creating it on first use
+ * (spec 002 B7). Returns null — not undefined — when the tab can't be grouped,
+ * matching the MCP surface's `null`-for-unavailable convention. `windowId` only
+ * matters when the group is created: it decides which window it lands in.
+ */
+export async function ensureMcpGroup(tabId: number, windowId?: number): Promise<number | null> {
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return null;
+  }
+  if (!isGroupableTab(tab)) return null;
+
+  if (mcpGroupId !== undefined) {
+    if (typeof tab.groupId === 'number' && tab.groupId === mcpGroupId) return mcpGroupId;
+    try {
+      await chrome.tabs.group({ groupId: mcpGroupId, tabIds: [tabId] });
+      return mcpGroupId;
+    } catch {
+      mcpGroupId = undefined; // group was closed — fall through and create a new one
+    }
+  }
+
+  try {
+    const targetWindow = windowId ?? windowIdOf(tab);
+    const groupId = targetWindow === WINDOW_ID_NONE
+      ? await chrome.tabs.group({ tabIds: [tabId] })
+      : await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: targetWindow } });
+    await chrome.tabGroups.update(groupId, { title: MCP_GROUP_TITLE, color: GROUP_COLOR_MCP });
+    mcpGroupId = groupId;
+    await persistMcpGroup();
+    return groupId;
+  } catch {
+    return null;
+  }
+}
+
+/** The most recently created extension group, if any exists this session
+ * (undefined once every group is closed — callers fall back to task-scoped
+ * grouping). Prefer `getExtensionGroupIdForWindow` when a window is known. */
 export function getExtensionGroupId(): number | undefined {
-  return extensionGroupId;
+  let latest: number | undefined;
+  for (const groupId of groupsByWindow.values()) latest = groupId;
+  return latest;
 }
 
-/** True when the given group id is the extension's own group. */
+/** That window's extension group, if the extension created one there. */
+export function getExtensionGroupIdForWindow(windowId: number): number | undefined {
+  return groupsByWindow.get(windowId);
+}
+
+/** The shared `Claude (MCP)` group, if it exists this session. */
+export function getMcpGroupId(): number | undefined {
+  return mcpGroupId;
+}
+
+/** True when the given group id is one of the extension's per-window groups.
+ * The MCP group is deliberately excluded — use `isMcpGroupId` for that. */
 export function isExtensionGroupId(groupId: number): boolean {
-  return extensionGroupId === groupId;
+  for (const gid of groupsByWindow.values()) if (gid === groupId) return true;
+  return false;
 }
 
-/** True when the group belongs to the extension (the extension group or any
- * task-scoped group created via manage_tabs). */
+/** True when the given group id is the `Claude (MCP)` group. */
+export function isMcpGroupId(groupId: number): boolean {
+  return mcpGroupId !== undefined && mcpGroupId === groupId;
+}
+
+/** True when the group belongs to the extension (any window's extension group,
+ * the MCP group, or any task-scoped group created via manage_tabs). */
 export function isExtensionTrackedGroup(groupId: number): boolean {
-  if (extensionGroupId === groupId) return true;
+  if (isExtensionGroupId(groupId)) return true;
+  if (isMcpGroupId(groupId)) return true;
   for (const gid of groupsByTask.values()) if (gid === groupId) return true;
   return false;
 }
 
-/** True when tabId is a member of the extension group (false when there is no
- * extension group this session or the tab can't be read). */
+/** True when tabId is a member of an extension group — its own window's group,
+ * another window's (a grouped tab keeps its group when dragged across windows),
+ * or the MCP group. False when no such group exists this session or the tab
+ * can't be read. */
 export async function isTabInExtensionGroup(tabId: number): Promise<boolean> {
-  if (extensionGroupId === undefined) return false;
+  if (groupsByWindow.size === 0 && mcpGroupId === undefined) return false;
   try {
     const tab = await chrome.tabs.get(tabId);
-    return typeof tab.groupId === 'number' && tab.groupId >= 0 && tab.groupId === extensionGroupId;
+    if (typeof tab.groupId !== 'number' || tab.groupId < 0) return false;
+    return isExtensionGroupId(tab.groupId) || isMcpGroupId(tab.groupId);
   } catch {
     return false;
   }
 }
 
-/** Drops the cached extension-group id — call when the group is removed. With no
- * groupId it always clears; with one it only clears when it matches. */
+/** Drops cached extension-group ids — call when a group is removed. With a
+ * groupId it only clears the window that owned it (other windows keep theirs);
+ * with none it clears every window plus the MCP group. */
 export function clearExtensionGroup(groupId?: number): void {
-  if (groupId === undefined || extensionGroupId === groupId) {
-    extensionGroupId = undefined;
-    persistExtensionGroup().catch(() => {});
+  let changed = false;
+  if (groupId === undefined) {
+    changed = groupsByWindow.size > 0;
+    groupsByWindow.clear();
+  } else {
+    for (const [windowId, gid] of groupsByWindow) {
+      if (gid === groupId) {
+        groupsByWindow.delete(windowId);
+        changed = true;
+      }
+    }
   }
+  if (mcpGroupId !== undefined && (groupId === undefined || mcpGroupId === groupId)) {
+    mcpGroupId = undefined;
+    persistMcpGroup().catch(() => {});
+  }
+  if (changed) persistExtensionGroup().catch(() => {});
 }
+
 
 /** Clears bookkeeping for a task without touching any tabs — call after the tabs
  * themselves have already been closed (see closeTaskTabs in background.ts). */

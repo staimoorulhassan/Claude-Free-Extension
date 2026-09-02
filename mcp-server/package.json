@@ -1,6 +1,6 @@
 {
   "name": "freebuff-mcp-server",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP server that lets VS Code, Claude Desktop, Cursor, and other AI tools connect and interact with your development environment",
   "type": "module",
   "main": "dist/index.js",

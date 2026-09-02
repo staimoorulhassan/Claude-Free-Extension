@@ -52,6 +52,48 @@ function RecordingsIcon() {
   );
 }
 
+function formatTokens(n: number): string {
+  if (n < 1000) return String(n);
+  if (n < 100_000) return `${(n / 1000).toFixed(1)}k`;
+  return `${Math.round(n / 1000)}k`;
+}
+
+/** Context-window chip: token count plus a thin fill bar that turns amber past
+ * settings.compactThreshold and red past 90%. Clicking it compacts. */
+function ContextMeter() {
+  const used = useStore(s => s.contextUsed);
+  const limit = useStore(s => s.contextLimit);
+  const threshold = useStore(s => s.settings.compactThreshold);
+  const runCommand = useStore(s => s.runCommand);
+
+  if (used <= 0 || limit <= 0) return null;
+
+  const ratio = Math.min(1, used / limit);
+  const percent = Math.round(ratio * 100);
+  const level = ratio > 0.9 ? 'error' : ratio > threshold ? 'warn' : '';
+
+  return (
+    <button
+      className={`header-context${level ? ` header-context--${level}` : ''}`}
+      onClick={() => void runCommand('compact', '')}
+      title={`Context ${percent}% full (${used.toLocaleString('en-US')} of ${limit.toLocaleString('en-US')} tokens) — click to compact`}
+      aria-label={`Context ${percent}% full — compact conversation`}
+    >
+      <span className="header-context-text">{`${formatTokens(used)} / ${formatTokens(limit)}`}</span>
+      <span
+        className="header-context-meter"
+        role="progressbar"
+        aria-valuenow={percent}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-label="Context window used"
+      >
+        <span className="header-context-fill" style={{ width: `${percent}%` }} />
+      </span>
+    </button>
+  );
+}
+
 export function Header() {
   const conversations = useStore(s => s.conversations);
   const activeId = useStore(s => s.activeConversationId);
@@ -133,6 +175,7 @@ export function Header() {
     <header className="header">
       <span className="header-title">{title}</span>
       <span className="header-provider">{providerLabel}</span>
+      <ContextMeter />
       {settings.computerUseEnabled && (
         <button
           className={`icon-btn ${isRecording ? 'icon-btn--recording' : ''}`}

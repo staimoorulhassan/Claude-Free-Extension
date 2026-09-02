@@ -8,13 +8,27 @@ import rehypeKatex from 'rehype-katex';
 import 'highlight.js/styles/atom-one-dark.min.css';
 import 'katex/dist/katex.min.css';
 import type { Message as MsgType, ContentBlock } from '@/lib/types';
+import { useStore } from '../store';
 import { ToolUseDisplay, ToolResultDisplay } from './ToolCall';
+
+/** Auto-compaction inserts a user message whose text starts with this prefix; it is
+ * a conversation boundary, not something the user said, so it renders as a divider. */
+const COMPACTION_PREFIX = '[Context compacted — ';
 
 function CopyIcon() {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} width={12} height={12}>
       <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
       <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+    </svg>
+  );
+}
+
+function RetryIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} width={12} height={12}>
+      <path d="M21 12a9 9 0 1 1-3.5-7.14"/>
+      <polyline points="21 3 21 9 15 9"/>
     </svg>
   );
 }
@@ -78,7 +92,14 @@ const markdownComponents = {
   },
 } as Parameters<typeof ReactMarkdown>[0]['components'];
 
-function BlockRenderer({ block, isStreaming }: { block: ContentBlock; isStreaming?: boolean }) {
+interface BlockProps {
+  block: ContentBlock;
+  isStreaming?: boolean;
+  showThinking: boolean;
+  thinkingExpanded: boolean;
+}
+
+function BlockRenderer({ block, isStreaming, showThinking, thinkingExpanded }: BlockProps) {
   if (block.type === 'text') {
     return (
       <div className="prose">
@@ -114,9 +135,10 @@ function BlockRenderer({ block, isStreaming }: { block: ContentBlock; isStreamin
     return <ToolResultDisplay block={block} />;
   }
   if (block.type === 'thinking') {
+    if (!showThinking) return null;
     return (
-      <details className="thinking-block">
-        <summary className="thinking-block summary">Thinking…</summary>
+      <details className="thinking-block" open={thinkingExpanded}>
+        <summary>Thinking…</summary>
         <div className="prose thinking-body">{block.thinking}</div>
       </details>
     );
@@ -124,8 +146,11 @@ function BlockRenderer({ block, isStreaming }: { block: ContentBlock; isStreamin
   return null;
 }
 
-export function Message({ message, isStreaming }: { message: MsgType; isStreaming?: boolean }) {
+export function Message({ message, isStreaming, isLast }: { message: MsgType; isStreaming?: boolean; isLast?: boolean }) {
   const [copied, setCopied] = useState(false);
+  const showThinking = useStore(s => s.settings.showThinking);
+  const thinkingExpanded = useStore(s => s.settings.thinkingExpanded);
+  const retryLast = useStore(s => s.retryLast);
 
   const copy = useCallback(() => {
     const text = message.content
@@ -137,6 +162,18 @@ export function Message({ message, isStreaming }: { message: MsgType; isStreamin
       setTimeout(() => setCopied(false), 1500);
     });
   }, [message.content]);
+
+  const only = message.content.length === 1 ? message.content[0] : undefined;
+  const compaction =
+    message.role === 'user' && only?.type === 'text' && only.text.startsWith(COMPACTION_PREFIX) ? only.text : null;
+
+  if (compaction !== null) {
+    return (
+      <div className="msg-compaction" role="separator">
+        <span className="msg-compaction-text">{compaction}</span>
+      </div>
+    );
+  }
 
   const isUser = message.role === 'user';
   const isEmpty = message.content.length === 0;
@@ -153,7 +190,13 @@ export function Message({ message, isStreaming }: { message: MsgType; isStreamin
             </div>
           ) : (
             message.content.map((block, i) => (
-              <BlockRenderer key={i} block={block} isStreaming={isStreaming && i === lastIdx} />
+              <BlockRenderer
+                key={i}
+                block={block}
+                isStreaming={isStreaming && i === lastIdx}
+                showThinking={showThinking}
+                thinkingExpanded={thinkingExpanded}
+              />
             ))
           )}
         </div>
@@ -164,6 +207,18 @@ export function Message({ message, isStreaming }: { message: MsgType; isStreamin
               <CopyIcon />
               {copied ? 'Copied' : 'Copy'}
             </button>
+            {isLast && (
+              <button
+                className="msg-copy"
+                onClick={() => void retryLast()}
+                disabled={isStreaming}
+                title="Retry this response"
+                aria-label="Retry this response"
+              >
+                <RetryIcon />
+                Retry
+              </button>
+            )}
           </div>
         )}
         {isUser && (

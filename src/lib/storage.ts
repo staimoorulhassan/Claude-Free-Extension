@@ -105,6 +105,35 @@ export async function saveConversations(conversations: Conversation[]): Promise<
   }
 }
 
+/** Merges `conversations` (newest-first) into whatever is already on disk instead of
+ * replacing it. Each side panel is its own document with its own in-memory copy, so a
+ * blind full-array write from one browser window silently deletes conversations another
+ * window created after this one loaded. Same-id collisions keep the newer `updatedAt`. */
+export function mergeConversations(mine: Conversation[], stored: Conversation[]): Conversation[] {
+  const byId = new Map<string, Conversation>();
+  for (const conv of stored) byId.set(conv.id, conv);
+  for (const conv of mine) {
+    const existing = byId.get(conv.id);
+    byId.set(conv.id, !existing || conv.updatedAt >= existing.updatedAt ? conv : existing);
+  }
+  return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** Read-merge-write of one conversation. Returns the merged list so callers can
+ * adopt it as their new in-memory state. */
+export async function upsertConversation(conv: Conversation): Promise<Conversation[]> {
+  const merged = mergeConversations([conv], await getConversations());
+  await saveConversations(merged);
+  return merged;
+}
+
+/** Deletes one conversation without clobbering conversations added by other windows. */
+export async function removeConversation(id: string): Promise<Conversation[]> {
+  const remaining = (await getConversations()).filter(c => c.id !== id);
+  await saveConversations(remaining);
+  return remaining;
+}
+
 export function generateId(): string {
   return `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 }

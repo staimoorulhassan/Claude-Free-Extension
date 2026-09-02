@@ -58,6 +58,7 @@ export function Chat() {
             key={msg.id}
             message={msg}
             isStreaming={isStreaming && i === messages.length - 1}
+            isLast={i === messages.length - 1}
           />
         ))
       )}

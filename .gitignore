@@ -1,10 +1,18 @@
 node_modules/
 .claude/
+.vscode/
 *.log
 .DS_Store
 Thumbs.db
 nul
 .freebuff/
+
+# Release archives — the GitHub Actions release job builds these on demand
+claude-free-extension-v*.zip
+mcp-server-v*.zip
+
+# Ad-hoc automation scratch scripts, never part of the extension build
+build/
 
 # Playwright e2e output
 test-results/

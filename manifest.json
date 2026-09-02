@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Claude Free",
-  "version": "3.9.6",
+  "version": "3.10.0",
   "description": "Free AI side panel for Chrome \u2014 supports any OpenAI-compatible provider (Gemini, DeepSeek, Groq, Ollama\u2026), full browser computer use, stealth Steel browser, and CAPTCHA solving. No Claude subscription needed.",
   "minimum_chrome_version": "116",
   "icons": {
@@ -30,7 +30,10 @@
     "downloads",
     "offscreen",
     "declarativeNetRequest",
-    "unlimitedStorage"
+    "unlimitedStorage",
+    "alarms",
+    "notifications",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>"
