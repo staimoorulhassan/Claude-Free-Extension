@@ -85,10 +85,17 @@ test('sidepanel: every icon-only button and every form control has a name', asyn
   // the generic has-a-label check even when unnamed — pin the explicit
   // aria-label the port adds (the runtime patch skipped these entirely).
   await expect(page.locator('input[aria-label="Use Steel stealth browser"]')).toHaveCount(1);
-  // Wait for the settings panel to settle (Provider select renders immediately;
-  // the model list controls appear only after the debounced fetch resolves).
-  await expect(page.locator('.settings select')).toHaveCount(2);
-  await page.waitForTimeout(1200); // allow the model-list fetch to resolve
+  // Wait for the settings panel to settle. The Provider select renders
+  // immediately; the model control swaps between <select> and <input> only once
+  // the 600ms-debounced model fetch resolves, so wait on that transition rather
+  // than on a select count that every new settings control invalidates.
+  await expect(page.locator('select[aria-label="Provider"]')).toHaveCount(1);
+  await page.waitForTimeout(700); // clear the 600ms model-list debounce
+  await page
+    .locator('.model-fetching')
+    .waitFor({ state: 'detached', timeout: 20_000 })
+    .catch(() => {}); // a provider that never answers must not fail the a11y check
+  await expect(page.locator('.settings [aria-label="Model"]')).toHaveCount(1);
   expect(await unnamedControls(page)).toEqual([]);
 });
 
