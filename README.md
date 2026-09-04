@@ -1,13 +1,13 @@
 <div align="center">
 
-# 🤖 Claude Free Extension — Free AI Browser Assistant + Boss Mode & Computer Use (v3.10.0)
+# 🤖 Claude Free Extension — Free AI Browser Assistant + Boss Mode & Computer Use (v4.0.0)
 
 > **The best free Claude alternative for Chrome.** A ChatGPT-style AI side panel powered by **any free LLM** — Gemini, DeepSeek, Groq, OpenRouter, Ollama, Pollinations — with **Boss Mode**, **full browser computer use**, **batch form automation**, and an **MCP server** that lets your IDE drive your real Chrome. No subscription. No credit card. 100% open-source.
 
-[![Version 3.10.0](https://img.shields.io/badge/version-3.10.0-ef4444.svg?style=for-the-badge)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[![Version 4.0.0](https://img.shields.io/badge/version-4.0.0-ef4444.svg?style=for-the-badge)](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 [![Chrome Extension](https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/mv3/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.5-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Tests 525 passing](https://img.shields.io/badge/tests-525%20passing-16a34a.svg)](#-development--testing)
+[![Tests 549 passing](https://img.shields.io/badge/tests-549%20passing-16a34a.svg)](#-development--testing)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Free AI](https://img.shields.io/badge/AI-Free%20Providers-16a34a.svg)](#-supported-providers-16-free-llms)
 [![MCP](https://img.shields.io/badge/MCP-Server-purple.svg)](#-mcp-server)
@@ -15,13 +15,48 @@
 
 **Free AI in your browser. Boss Mode on. Zero API cost to start.**
 
-[🚀 Install in 60s](#-install-in-60-seconds) · [🔥 What's New in 3.10.0](#-whats-new-in-3100) · [🎯 Free Providers](#-supported-providers-16-free-llms) · [🖥️ Computer Use](#️-browser-computer-use) · [⚡ Batch Forms](#-batch-form-automation) · [🔴 Boss Mode](#-boss-mode) · [🔌 MCP Server](#-mcp-server) · [🛠️ Troubleshooting](#️-troubleshooting) · [📦 Releases](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
+[🚀 Install in 60s](#-install-in-60-seconds) · [🔥 What's New in 4.0.0](#-whats-new-in-400) · [🎯 Free Providers](#-supported-providers-16-free-llms) · [🖥️ Computer Use](#️-browser-computer-use) · [⚡ Batch Forms](#-batch-form-automation) · [🔴 Boss Mode](#-boss-mode) · [🔌 MCP Server](#-mcp-server) · [🛠️ Troubleshooting](#️-troubleshooting) · [📦 Releases](https://github.com/staimoorulhassan/Claude-Free-Extension/releases)
 
-<img src="docs/screenshots/demo-banner.svg" width="900" alt="Claude Free Extension v3.10.0 - free AI browser assistant with Boss Mode, MCP server and computer use"/>
+<img src="docs/screenshots/demo-banner.svg" width="900" alt="Claude Free Extension v4.0.0 - free AI browser assistant with Boss Mode, MCP server and computer use"/>
 
 **Keywords:** `chrome extension` `free ai assistant` `claude alternative` `free chatgpt` `gemini free` `groq free` `openrouter free` `browser automation` `computer use` `form autofill` `mcp server` `ollama` `side panel` `ai agent`
 
 </div>
+
+---
+
+## 🔥 What's New in 4.0.0
+
+Two things you feel on every single message: the chat stops fighting your scroll, and primed replies stop echoing their own opening.
+
+### 📜 A scroll that actually behaves
+
+The panel used to yank you back to the bottom on every streamed token. Scroll up to re-read something mid-answer and it snatched the view away again. Fixed properly:
+
+- **Reading up top is respected.** The moment you scroll up, the pin lets go — and it stays let go for the rest of that reply, no matter how much text streams in
+- **Scroll back to the bottom and it re-pins**, so you keep following live output without touching anything
+- Pinning now tracks **content height, not message count** — a growing reply is one message, so counting messages could never see it
+- A `MutationObserver` on `characterData` catches streamed text; a `ResizeObserver` catches the reflows that mutate nothing (panel resize, an image finally loading)
+- Auto-follow scrolls **instantly** while the stylesheet keeps `scroll-behavior: smooth` for your own jumps — a smooth animation per token queued up and stuttered
+- Our own scroll no longer reads as a user gesture, so following the stream can't accidentally unpin itself
+- 32px of bottom slack, 1px of jitter tolerance: sub-pixel layout noise is no longer mistaken for "the user scrolled"
+- Switching conversations re-pins, because the old pin state means nothing in a new thread
+
+### 🎭 Assistant prefill parity on OpenAI-compatible providers
+
+Prime the model's mouth — end your request on an `assistant` turn — and Anthropic continues from it. `/chat/completions` has no such thing, so providers **repeat what you primed** and the tail lands twice: `<title><title>Weather`. The adapter now removes it:
+
+- The echo is stripped whether it arrives **whole or split across stream chunks** — text is held back until there's enough to judge, then released
+- **The held text is never lost.** A reply shorter than the prefill still emits; a reply that is *pure* echo opens no text block at all instead of emitting an empty one
+- Held text is **flushed before a tool block opens**, so text and `tool_use` blocks never interleave their indices
+- A single coincidental character isn't treated as an echo — that's almost always the answer's first letter
+- A trailing assistant turn carrying a `tool_use` block is **not** a prefill; it's a real turn awaiting its result, and stripping it would delete the model's own words
+- Works on the streaming path, the Tier-2 path, and the non-streaming path alike
+
+### 🧪 Under the hood
+
+- **549 tests** (was 525) — 497 vitest across 28 files, 52 spec tests. Pin logic and echo-stripping are pure functions, tested directly; the adapter is round-tripped through a stubbed SSE provider
+- Clean `tsc --noEmit`, clean build
 
 ---
 
@@ -182,7 +217,7 @@ A **free AI browser assistant** and the best free alternative to Claude Pro & Ch
 
 > **No build needed — `dist/` ships pre-built.**
 
-1. **Download** `claude-free-extension-v3.10.0.zip` from the [latest release](https://github.com/staimoorulhassan/Claude-Free-Extension/releases/latest) → unzip
+1. **Download** `claude-free-extension-v4.0.0.zip` from the [latest release](https://github.com/staimoorulhassan/Claude-Free-Extension/releases/latest) → unzip
 2. Chrome → `chrome://extensions` → enable **Developer mode** (top-right)
 3. **Load unpacked** → select the unzipped folder
 4. Pin 📌 "Claude Free" → press `Ctrl+E` (`Cmd+E` on Mac) on any page
@@ -199,7 +234,7 @@ npm run build          # → dist/
 # chrome://extensions → Developer mode → Load unpacked → select dist/
 ```
 
-**Upgrading from an older version:** `chrome://extensions` → click the reload ↻ icon → reopen the side panel. The version should read **3.10.0** — that is how you confirm the new build actually loaded. Chrome will also ask you to re-approve the extension, because 3.10.0 adds three permissions ([why](#new-permissions-in-3100--and-why)).
+**Upgrading from an older version:** `chrome://extensions` → click the reload ↻ icon → reopen the side panel. The version should read **4.0.0** — that is how you confirm the new build actually loaded. Upgrading from 3.9.x or older, Chrome will also ask you to re-approve the extension, because 3.10.0 added three permissions ([why](#-new-permissions-in-3100--and-why)). 4.0.0 adds none.
 
 ---
 
@@ -454,7 +489,7 @@ Conversation writes are **read-merge-write** (`upsertConversation` / `removeConv
 <details>
 <summary><b>"API request failed" on every message</b></summary>
 
-1. Confirm the version reads **3.10.0** in `chrome://extensions` — most of these failures were fixed in 3.9.6 and carried forward.
+1. Confirm the version reads **4.0.0** in `chrome://extensions` — most of these failures were fixed in 3.9.6 and carried forward.
 2. Free endpoints throttle hard. A `5xx` after 3 attempts means the provider dropped the request — retry, or switch provider.
 3. A `401`/`403` means the key is wrong or missing. A `404`/`400` usually means the **model id** does not exist on that provider — press ↻ next to Model and pick from the fetched list.
 4. Using a custom base URL? Its origin must be in `connect-src` inside `manifest.json`, otherwise Chrome's CSP blocks the request before it leaves the browser.
@@ -499,7 +534,7 @@ Without a target, a browser tool runs on the **last-focused window's active tab*
 <details>
 <summary><b>A scheduled task never fired</b></summary>
 
-Chrome does not run alarms while the browser is fully closed — the task fires at the next launch instead. Confirm the extension shows **3.10.0** (older builds lack the `alarms` permission), and that you approved the permission prompt after upgrading. If the side panel was shut, the prompt is queued and handed over the next time it opens.
+Chrome does not run alarms while the browser is fully closed — the task fires at the next launch instead. Confirm the extension shows **4.0.0** (builds older than 3.10.0 lack the `alarms` permission), and that you approved the permission prompt after upgrading. If the side panel was shut, the prompt is queued and handed over the next time it opens.
 
 </details>
 
@@ -516,6 +551,7 @@ A scanned PDF has no text layer — page images are sent instead, which needs a 
 
 | Version | Highlights |
 |---|---|
+| **v4.0.0** | **Reading-comfort release** — the chat no longer fights your scroll: the auto-follow pin releases the moment you scroll up and re-takes when you return to the bottom, driven by content height (`MutationObserver` on `characterData` + `ResizeObserver`) instead of message count, with instant follow scrolls, self-scroll suppression, 32px bottom slack and a re-pin on conversation switch. Plus **assistant prefill parity** on every OpenAI-compatible provider — a primed `assistant` turn no longer comes back echoed, stripped whether the echo arrives whole or split across stream chunks, with held text always flushed (before a tool block, or at stream end) and never emitted as an empty block. 549 tests |
 | **v3.10.0** | **Official-parity release** — tab-context echo on every tool result, explicit `target_tab_id` targeting, screenshot byte budgeting, indicator hidden before each action, `read_page` depth + inline `<select>` options, console/network reader tools, `list_tabs`, CDP file upload, plan mode, per-domain permissions, native-messaging transport, separate `Claude (MCP)` group, saved shortcuts, scheduled tasks, model-written compaction, slash commands + `/retry`, up-arrow recall, context meter, thinking show/hide, PDF/Markdown/video knowledgebase attachments, per-window conversations with merged saves and live cross-window sync. Adds the `alarms`, `notifications` and `nativeMessaging` permissions |
 | **v3.9.6** | **Reliability release** — key-free `Authorization` fix, honest model resolution, passthrough error normalization, empty-stream retry, status-anchored error messages, cross-session memory & progress tracker revived, dropped-tool-call fix, Boss Mode acts instead of asking, read-aware approval gate, batch form pipeline documented, `auto_submit` and `fill_form_batch` hardened (native value setter for React/Vue). Also ships two previously untagged fixes: blank screenshot after scroll (`captureVisibleTab` primary, CDP no-clip fallback) and the invalid microphone permission / widened CSP `connect-src` |
 | **v3.9.5** | Batch ad upload — `collect_all_fields`, `fill_form_batch`, `upload_media`, `validate_form`, `auto_submit`; screenshot-free page verification |
@@ -541,6 +577,14 @@ PRs welcome. `git checkout -b feat/xyz` → `npm run type-check && npm test && n
 To add a provider: add a preset to `PROVIDERS` in `src/lib/openai-compat.ts`, then add its origin to `connect-src` in `manifest.json`.
 
 **GitHub topics:** `chrome-extension` `ai-assistant` `claude-alternative` `free-ai` `chatgpt-free` `gemini` `groq` `ollama` `browser-automation` `computer-use` `form-autofill` `mcp` `mcp-server` `side-panel` `typescript` `openrouter`
+
+---
+
+## ⚖️ Copyright & takedown
+
+This project is MIT licensed and unaffiliated with Anthropic. "Claude" is a trademark of Anthropic PBC, used here only to describe what this extension talks to.
+
+**If you hold rights to anything here and object to its publication, email <staimoorulhassan@gmail.com> and it will be removed.** No dispute, no delay.
 
 ---
 

@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
 import { useStore } from '../store';
+import { useScrollPin } from '../useScrollPin';
 import { Message } from './Message';
 
 const QUICK_PROMPTS = [
@@ -39,17 +39,13 @@ export function Chat() {
   const conversations = useStore(s => s.conversations);
   const activeId = useStore(s => s.activeConversationId);
   const isStreaming = useStore(s => s.isStreaming);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useScrollPin<HTMLDivElement>(activeId);
 
   const conversation = conversations.find(c => c.id === activeId);
   const messages = conversation?.messages ?? [];
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, isStreaming]);
-
   return (
-    <div className="chat" role="log" aria-live="polite">
+    <div className="chat" role="log" aria-live="polite" ref={scrollRef}>
       {messages.length === 0 ? (
         <EmptyState />
       ) : (
@@ -62,7 +58,6 @@ export function Chat() {
           />
         ))
       )}
-      <div ref={bottomRef} />
     </div>
   );
 }

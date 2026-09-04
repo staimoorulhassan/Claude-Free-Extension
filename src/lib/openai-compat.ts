@@ -446,9 +446,56 @@ function mapFinishReason(r: string | null | undefined): string {
   }
 }
 
+// ─── Assistant prefill ────────────────────────────────────────────────────────
+// Anthropic lets a request end on an assistant turn and continues that text
+// rather than starting a new one; background.ts leans on it to get a bare tab
+// group title out of the model instead of a sentence about one. /chat/completions
+// has no equivalent — a provider either continues the turn, in which case the
+// prefill's tail comes back echoed at the head of the reply, or ignores it and
+// answers from scratch. Sending the turn as an ordinary assistant message and
+// stripping the echo on the way back gives callers Anthropic's semantics either
+// way. Without this the model's answer arrives glued to the tag it was primed
+// with, which is how a literal "<title>" ends up as a tab group's name.
+
+/** The trailing assistant turn's text, or '' when the request doesn't end on one. */
+export function assistantPrefill(messages: unknown): string {
+  const list = Array.isArray(messages) ? messages : [];
+  const last = list[list.length - 1] as { role?: string; content?: unknown } | undefined;
+  if (!last || last.role !== 'assistant') return '';
+  const c = last.content;
+  if (typeof c === 'string') return c;
+  if (!Array.isArray(c)) return '';
+  // An assistant turn carrying anything but text is not a prefill — it is a real
+  // turn waiting on a tool result, and its text must not be stripped from the reply.
+  if (c.some(b => b && (b as { type?: string }).type !== 'text')) return '';
+  return c.map(b => {
+    const t = (b as { text?: unknown } | null)?.text;
+    return typeof t === 'string' ? t : '';
+  }).join('');
+}
+
+/** Shortest echo worth trusting — a single character collides far too often. */
+const MIN_ECHO = 2;
+
+/**
+ * Drops a leading repeat of the prefill's tail, longest match first.
+ *
+ * Providers echo a varying amount: all of it, the last line, the last few
+ * characters. Matching the longest suffix first keeps the strip greedy without
+ * cutting into text the model actually wrote.
+ */
+export function stripEchoedPrefill(text: string, prefill: string): string {
+  if (!text || !prefill) return text;
+  const max = Math.min(prefill.length, text.length);
+  for (let n = max; n >= MIN_ECHO; n--) {
+    if (text.startsWith(prefill.slice(prefill.length - n))) return text.slice(n);
+  }
+  return text;
+}
+
 // ─── SSE stream translator — OpenAI → Anthropic ───────────────────────────────
 
-function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropicModel: string, msgId: string): ReadableStream<Uint8Array> {
+function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropicModel: string, msgId: string, prefill = ''): ReadableStream<Uint8Array> {
   const enc = new TextEncoder();
   const dec = new TextDecoder();
 
@@ -484,6 +531,40 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
           blockIdx++;
           textOpen = false;
           thinkingOpen = false;
+        };
+
+        // Prefill echo: text is held back until there is enough of it to tell
+        // whether the provider repeated the primed turn — see stripEchoedPrefill.
+        // Only the emit is deferred; nothing is dropped, and the text block is
+        // opened lazily so a reply that is pure echo leaves no empty block behind.
+        let held = '';
+        let echoPending = prefill.length > 0;
+
+        const emitText = (text: string) => {
+          if (!text) return;
+          if (thinkingOpen) closeOpenBlock();
+          if (!textOpen) {
+            textOpen = true; anyBlock = true;
+            enq(sse('content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'text', text: '' } }));
+          }
+          enq(sse('content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'text_delta', text } }));
+        };
+
+        const flushHeld = () => {
+          if (!echoPending) return;
+          echoPending = false;
+          const out = stripEchoedPrefill(held, prefill);
+          held = '';
+          emitText(out);
+        };
+
+        const pushText = (text: string) => {
+          if (!echoPending) { emitText(text); return; }
+          held += text;
+          // Wait for at least as much text as the prefill; a shorter stream is
+          // resolved by flushHeld at the end.
+          if (held.length < prefill.length) return;
+          flushHeld();
         };
 
         while (true) {
@@ -525,16 +606,10 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
               enq(sse('content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'text_delta', text: reasoning } }));
             }
 
-            if (delta['content']) {
-              if (thinkingOpen) closeOpenBlock();
-              if (!textOpen) {
-                textOpen = true; anyBlock = true;
-                enq(sse('content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'text', text: '' } }));
-              }
-              enq(sse('content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'text_delta', text: delta['content'] } }));
-            }
+            if (delta['content']) pushText(String(delta['content']));
 
             if (Array.isArray(delta['tool_calls'])) {
+              flushHeld();
               if (textOpen || thinkingOpen) closeOpenBlock();
               for (const tc of delta['tool_calls'] as Record<string, unknown>[]) {
                 const ti = (tc['index'] as number) ?? 0;
@@ -552,6 +627,7 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
           }
         }
 
+        flushHeld();
         if (textOpen || thinkingOpen) enq(sse('content_block_stop', { type: 'content_block_stop', index: blockIdx }));
         if (!anyBlock) {
           enq(sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }));
@@ -578,7 +654,7 @@ function buildAnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropi
 // perspective (a UX regression vs. native providers) but that's the honest
 // trade-off for a text-embedded tool-call protocol; see research.md §8.
 
-async function buildTier2AnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropicModel: string, msgId: string): Promise<ReadableStream<Uint8Array>> {
+async function buildTier2AnthropicStream(openaiStream: ReadableStream<Uint8Array>, anthropicModel: string, msgId: string, prefill = ''): Promise<ReadableStream<Uint8Array>> {
   const dec = new TextDecoder();
   const reader = openaiStream.getReader();
   let buf = '', fullText = '', inTokens = 0, outTokens = 0, finishReason = 'stop';
@@ -608,7 +684,8 @@ async function buildTier2AnthropicStream(openaiStream: ReadableStream<Uint8Array
     }
   }
 
-  const { visibleText, toolCalls, parseErrors } = parseTier2Response(fullText);
+  // This path already has the whole reply in hand, so the echo needs no hold-back.
+  const { visibleText, toolCalls, parseErrors } = parseTier2Response(stripEchoedPrefill(fullText, prefill));
   const stopReason = toolCalls.length > 0 ? 'tool_use' : mapFinishReason(finishReason);
 
   const enc = new TextEncoder();
@@ -807,6 +884,7 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
     for (const msg of (ab['messages'] as Record<string, unknown>[]) ?? []) {
       oaiMessages.push(...messageToOAI(msg as { role: string; content: unknown }, supportsVision));
     }
+    const prefill = assistantPrefill(ab['messages']);
 
     const oaiBody: Record<string, unknown> = {
       model: resolvedModel,
@@ -856,8 +934,8 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
 
     if (streaming) {
       const anthropicStream = useTier2
-        ? await buildTier2AnthropicStream(resp.body!, anthropicModel, msgId)
-        : buildAnthropicStream(resp.body!, anthropicModel, msgId);
+        ? await buildTier2AnthropicStream(resp.body!, anthropicModel, msgId, prefill)
+        : buildAnthropicStream(resp.body!, anthropicModel, msgId, prefill);
       return new Response(anthropicStream, {
         status: 200,
         headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
@@ -874,7 +952,7 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
     if (useTier2) {
       // T044 (non-streaming path): parse the same <tool_call> protocol out of the
       // one-shot response text.
-      const { visibleText, toolCalls, parseErrors } = parseTier2Response((msg['content'] as string) ?? '');
+      const { visibleText, toolCalls, parseErrors } = parseTier2Response(stripEchoedPrefill((msg['content'] as string) ?? '', prefill));
       const text = parseErrors.length ? `${visibleText}\n\n[Tool-call parse error: ${parseErrors.join('; ')}]` : visibleText;
       if (text) content.push({ type: 'text', text });
       for (const call of toolCalls) {
@@ -882,7 +960,10 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
       }
       if (toolCalls.length > 0) stopReason = 'tool_use';
     } else {
-      if (msg['content']) content.push({ type: 'text', text: msg['content'] });
+      if (msg['content']) {
+        const text = stripEchoedPrefill(msg['content'] as string, prefill);
+        if (text) content.push({ type: 'text', text });
+      }
       if (Array.isArray(msg['tool_calls'])) {
         for (const tc of msg['tool_calls'] as Record<string, unknown>[]) {
           const fn = tc['function'] as Record<string, unknown>;
