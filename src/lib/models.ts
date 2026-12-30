@@ -62,7 +62,8 @@ export async function fetchProviderModels(config: ProviderConfig, fetchFn: Fetch
 
   try {
     const headers: Record<string, string> = { 'Accept': 'application/json' };
-    if (config.apiKey) headers['Authorization'] = `Bearer ${config.apiKey}`;
+    const trimmedKey = config.apiKey?.trim();
+    if (trimmedKey) headers['Authorization'] = `Bearer ${trimmedKey}`;
 
     const resp = await fetchFn(`${base}/models`, { headers, signal: ctrl.signal });
     if (!resp.ok) return { free: [], paid: [] };

@@ -779,7 +779,7 @@ export function createOpenAICompatibleFetch(config: ProviderConfig): typeof fetc
         ? config.baseURL.replace(/\/$/, '').replace(/\/v1$/, '')
         : preset.anthropicBaseURL.replace(/\/$/, ''))
     : '';
-  const apiKey = config.apiKey ?? '';
+  const apiKey = (config.apiKey ?? '').trim(); // pasted keys often carry spaces/newlines -> spurious 401 (#66)
   const defaultModel = config.defaultModel ?? preset.defaultModel ?? 'gpt-4o';
   // Hard cap on output tokens: clamp so we never exceed the model's max_output,
   // which otherwise 400s mid-task and stops the agent loop mid-way.
